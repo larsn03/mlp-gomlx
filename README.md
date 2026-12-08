@@ -93,4 +93,30 @@ JPEG decoding of the 696 photos. Numbers and targets are in SPEC.md §8.
 
 ## Status
 
-`SPEC.md` is written and approved; the implementation follows the milestones (M1&ndash;M7) listed there.
+Milestones M0&ndash;M3 of `SPEC.md` §10 are done and measured on the real data; M4 (`--train`) and M5
+(`--classify`) are the next two commits, and until they exist those two commands print
+`not implemented yet — milestone M4/M5` and exit 2 instead of inventing a number.
+
+What works today, run on the 36 414-image tree:
+
+```console
+$ ./mlp --split-data
+mlp 0.1.0-dev · GoMLX v0.28.48 · 1.27.4 linux/amd64 · git 8c6a90ee37 2026-12-08
+config: activation=relu hidden=[256,128] output=6 bias=true layer_norm=false dropout=0 · image=30x30x3/approx_bilinear/zeroToOne · lr=0.001 schedule=constant
+
+split report — assets/images
+
+strategy:        class-stratified
+train_fraction:  0.6 (seed 42)
+classes:         6 (Fahrtrichtung links, Fahrtrichtung rechts, Stop, Vorfahrt gewähren, Vorfahrt von rechts, Vorfahrtsstraße)
+decodable:       36414 images
+training:        21846 (60.0%)
+to be classified: 14568 (40.0%)
+…
+decode pass: 47.146s · copy: 1.025s
+```
+
+Re-running the same config &mdash; even with `--force`, which empties both trees and copies all 36 414
+files again &mdash; produces a byte-identical `output/split-manifest.csv`, which is the point of hashing
+each sample path instead of shuffling a directory listing (§3.2). `go test -race -count=1 ./...` is green
+over `mlp-gomlx`, `config`, `imagex` and `split`.

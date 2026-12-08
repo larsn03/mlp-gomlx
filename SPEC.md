@@ -1,7 +1,7 @@
 # SPEC.md — `mlp`: 30×30 traffic-sign classifier on GoMLX
 
 Status: **v1.0 — approved for implementation** (2026-12-08)
-Repository: <https://github.com/larsn03/mlp-gomlx> · Language: Go 1.27 · Engine: [GoMLX](https://github.com/gomlx/gomlx) `v0.28.47`
+Repository: <https://github.com/larsn03/mlp-gomlx> · Language: Go 1.27 · Engine: [GoMLX](https://github.com/gomlx/gomlx) `v0.28.48`
 
 ---
 
@@ -82,7 +82,7 @@ assets/images/
 ## 3. CLI contract
 
 ```
-./mlp --split-data [--config F] [--force] [--dry-run]
+./mlp --split-data [--config F] [--force] [--dry-run] [--domain-marker NAME]
 ./mlp --train      [--config F] [--model-dir D] [--resume]
 ./mlp --classify   [--config F] [--model-dir D] [--limit N] [--out F] [--force]
 ./mlp --help | --version
@@ -143,18 +143,26 @@ output/
 3. Assign the label from the top-level class folder; assign `domain = photo` if the extension is
    `.jpg/.jpeg/.png` **and** the parent folder is `3500`, else `domain = synthetic` (cheap proxy: the
    extension alone is sufficient for this dataset, but the check is explicit so it survives data refreshes).
-4. Deterministic **class-stratified** split with `split.seed`: shuffle each class' file list with a
-   seeded PRNG, take the first `round(n * train_fraction)` (0.6) as training, the rest as
-   to-be-classified. With 6 069 per class → **3 641 train + 2 428 test per class**
+4. Deterministic **class-stratified** split with `split.seed`: rank each class' file list by
+   `fnv1a("<seed>|<relative path>")` and take the first `ceil(n · (1 - train_fraction))` entries as
+   to-be-classified, the rest as training. A per-sample hash rather than a seeded shuffle on purpose: a
+   shuffle also depends on the *order* the files were found in, so adding one unrelated photo could move
+   other samples between the sides. With the hash, the side a file lands on depends only on its own
+   relative path and on `split.seed` — a unit test adds a fourth class and checks that none of the first
+   three classes' assignments move. With 6 069 per class → **3 641 train + 2 428 test per class**
    (21 846 train / 14 568 test). Guarantees both splits contain all 6 classes and, per class, the same
    proportion of the two domains (the shuffle is over the class' whole list, so domains mix naturally).
    These exact numbers hold because step 2 currently finds 0 undecodable files.
 5. **Copy** (never move) files with their relative sub-path preserved, `0644`, source tree untouched.
 6. Write `classes.txt`, `split-manifest.csv`, `split-report.txt` — the report quotes the decode pass
-   headline, e.g. `decoded 36414/36414 ok · 0 undecodable · 48.7s with 8 workers`.
-7. Idempotency: if `output/training-data` or `output/to-be-classified-data` is non-empty → stop with a
-   clear message unless `--force` (with `--force` both trees are removed first). `--dry-run` prints the
-   plan (including the decode-pass result) and copies nothing.
+   headline, e.g. `decoded 36414/36414 ok · 0 undecodable · 47.1s with 8 workers`, plus the per-class
+   train/test table and the real-photo share of each side.
+7. Idempotency: if `output/training-data` or `output/to-be-classified-data` already holds files, stop with
+   a clear message **before the decode pass starts** (shipped: refusing costs 0.07 s, not 49 s) unless
+   `--force`. With `--force` both trees are **emptied first**, because a file the previous split left in
+   `training-data` that this split assigns to the test set would otherwise sit in both trees and let the
+   model train on its own label. `--dry-run` prints the plan (including the decode-pass result) and writes
+   nothing.
 8. Alternative strategies selectable via `split.strategy` (documented, not required for v1 acceptance):
    `class-stratified` (default) · `domain-holdout` (train only on `synthetic`, test only on real photos).
 
@@ -361,7 +369,8 @@ Implementation notes:
 * `activation.FromName` **panics** on an unknown name (`"invalid activation name %q: options are …"`); the
   config package recovers that panic into a normal error + exit code 2, and never falls back to `relu`.
 * `--train` prints the resolved value in its first line —
-  `config: activation=Relu hidden=[256,128] image=30x30x3/approx_bilinear/zeroToOne params=725382 backend="Go Backend"` —
+  `config: activation=relu hidden=[256,128] image=30x30x3/approx_bilinear/zeroToOne params=725126 backend="Go Backend"` —
+  (the activation is echoed in its normalised lower-case spelling, §5.1)
   and `--classify` prints the same line plus the ✓/✗ against the stored fingerprint.
 
 **Evidence so far** (throwaway prototype, 21 848 synthetic examples of shape 2 700 → `[256,128]` → 6,
@@ -392,8 +401,9 @@ Loss = `loss.SparseCategoricalCrossEntropyLogits` (labels are `int64` class indi
 metrics = moving-average sparse-categorical accuracy (train) + mean sparse-categorical accuracy (eval).
 Softmax is applied only for reporting, never inside the graph.
 
-With `[256, 128]` the trainable parameter count is **725 382**
-(2700·256+256 + 256·128+128 + 128·6+6) — the exact number is printed by `--train`.
+With `[256, 128]` the trainable parameter count is **725 126**
+(2700·256+256 + 256·128+128 + 128·6+6 = 691 456 + 32 896 + 774) — the exact number is printed by `--train`
+and asserted by `TestShippedConfig`, which is how the earlier 725 382 in this file got corrected.
 
 ### 5.3 The config is applied identically by `--train` and `--classify`
 
@@ -426,7 +436,14 @@ requires the guard:
    graph 22b7…c4  # sha256 over the keys the graph and the inputs depend on → the guard
    ```
 
-   `config.GraphFingerprint(cfg)` covers exactly
+   Implementation note (shipped): the digest is built from the config marshalled **through its yaml
+   tags** and flattened into sorted `path<0x1d>value` lines — key order, comments and the file's location
+   cannot change a hash; a list of scalars hashes as one value (`architecture.hidden_layers: [256 128]`)
+   so a diff names the key the user actually edited; scalars go through one formatter (strings quoted,
+   floats in shortest round-trip form) so a message can never show `"256"` for the number `256`. The guard
+   API is `cfg.CheckGraph(modelDir, classes)` — a mismatch is a *result*, not an error, so `--force` can
+   ignore it — plus `cfg.GraphDiff(...)`/`config.GraphDiffValues(...)`, which name the changed keys as YAML
+   paths. `config.GraphFingerprint(cfg)` covers exactly
    `architecture.activation, hidden_layers, output_neurons, bias, layer_norm, dropout` +
    `image.width, height, channels, resample, normalize, pad_square` + the class list, as a sorted
    `key=value` list. (`training.*`, `split.*`, `checkpoint.*`, `paths.*` are deliberately **not** in it, so
@@ -599,7 +616,7 @@ a JSON sidecar for exactly that); it is the wrong format for the *weights*, whic
 canonical artifact therefore stays GoMLX's native checkpoint; `--export-json` is provided as an
 opt-in, portable single-file snapshot.**
 
-Measured on this project's model (`[2700→256→128→6]`, 725 382 trainable params,
+Measured on this project's model (`[2700→256→128→6]`, 725 126 trainable params,
 3 epochs, `training/` = 21 848 examples):
 
 | Artifact | Size (measured) | Notes |
@@ -636,7 +653,7 @@ custom logic.
 
 | Step | Measurement |
 | --- | --- |
-| BMP decode + resize to 30×30 + normalise | **4 880 images/s** single-threaded |
+| BMP decode + resize to 30×30 + normalise | **4 880 images/s** single-threaded (prototype); `go test -bench` on the shipped `imagex` measures **72.7 µs/image = 13 750 images/s** |
 | JPEG 3750×3750 decode + resize | **~7 images/s** single-threaded (140 ms each — 1734 photos ⇒ ~4 min serial) |
 | same JPEG decode, 4 parallel workers | **~24 images/s aggregate** (near-linear, 4 procs × 289 photos in 48 s) |
 | 1 epoch, `[256,128]`, batch 64, 21 848 × 2700 (≈ the 21 846 training images) | **3.1 s** (7 092 examples/s, 341 steps, 9.0 ms/step) |
@@ -646,7 +663,9 @@ custom logic.
 | **decode-everything pass over all 36 414 images (`--split-data` step 2), 12 workers** | **42.5 s** (857 images/s), **0 failures** |
 | same pass, **8 workers** (`inference.workers` default) | **48.7 s** (747 images/s) |
 | same pass, 4 workers | 76.4 s (476 images/s) — the knee is around 8 workers, so going higher is pointless |
-| full classify (14 568 images = 13 872 crops + 696 photos, 8 workers) | ≈ **20 s** (48.7 s × 14 568/36 414 for decode, + ~0.6 s of inference) |
+| full classify (14 568 images = 13 839 crops + 729 photos, 8 workers) | ≈ **20 s** (47 s × 14 568/36 414 for decode, + ~0.6 s of inference) |
+| **`./mlp --split-data` end to end, shipped code, real dataset** (measured 2026-12-09) | **48.7 s** = 47.1 s decode-everything (765 images/s, 8 workers, 0 failures) + **1.0 s** to copy 36 414 files with the page cache warm (~143 s cold) → inside the 3 min budget |
+| `--split-data` with an existing output tree and no `--force` | 0.07 s — the guard runs before any decoding |
 
 Budget / acceptance targets (all derived from the measurements above, 24-core machine):
 
@@ -704,16 +723,34 @@ gopkg.in/yaml.v3    v3.0.1              // already a transitive GoMLX dependency
 
 ## 10. Milestones & acceptance criteria
 
+**Status (2026-12-09): M0 ✅, M1 ✅, M2 ✅, M3 ✅.** `go vet ./...` clean, `gofmt -l` empty, and
+`go test -race -count=1 ./...` green over `mlp-gomlx`, `config`, `imagex`, `split`. Evidence in §10.1.
+
 | # | Deliverable | Acceptance check |
 | --- | --- | --- |
-| **M0** | Repo hygiene: `SPEC.md`, `README.md`, `.gitignore`, `config/network.yaml`, `go.mod` pinned | `git ls-files` shows no `assets/` or `output/` entries |
-| **M1** | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error; **table test: every activation name in §5.1 maps to the exact `activation.Type*` constant and an unknown name returns an error instead of panicking; `lr_schedule` accepts exactly `constant|cosine|cosine_warmup` and rejects `lr_min ≥ learning_rate`; `GraphFingerprint` changes exactly when a §5.3 guarded key changes (and not when `training.epochs` or `training.lr_schedule` does)** |
-| **M2** | `imagex` + unit tests (BMP 80×60 → 2700 floats in [0,1]; JPEG → same; gray/black/white known values) | `go test ./imagex` deterministic; measured ≥ 4 000 images/s |
-| **M3** | `./mlp --split-data` | decode-everything pass reports `36414/36414 ok · 0 undecodable` in `output/decode-report.txt` with an empty `output/undecodable.csv`; 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses, wall time ≤ 3 min |
+| **M0** ✅ | Repo hygiene: `SPEC.md`, `README.md`, `.gitignore`, `config/network.yaml`, `go.mod` pinned | `git ls-files` shows no `assets/` or `output/` entries |
+| **M1** ✅ | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error; **table test: every activation name in §5.1 maps to the exact `activation.Type*` constant and an unknown name returns an error instead of panicking; `lr_schedule` accepts exactly `constant|cosine|cosine_warmup` and rejects `lr_min ≥ learning_rate`; `GraphFingerprint` changes exactly when a §5.3 guarded key changes (and not when `training.epochs` or `training.lr_schedule` does)** |
+| **M2** ✅ | `imagex` + unit tests (BMP 80×60 → 2700 floats in [0,1]; JPEG → same; gray/black/white known values) | `go test ./imagex` deterministic; measured ≥ 4 000 images/s |
+| **M3** ✅ | `./mlp --split-data` | decode-everything pass reports `36414/36414 ok · 0 undecodable` in `output/decode-report.txt` with an empty `output/undecodable.csv`; 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses, wall time ≤ 3 min |
 | **M4** | `./mlp --train` | trains 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `checkpoint-latest.txt` + `network.yaml` + `config.sha256` + `classes.txt` present, first stdout line names activation/layers/image settings **and the resolved lr policy (`lr=… schedule=…`)**, wall time ≤ 6 min |
 | **M5** | `./mlp --classify` | `classify.log` has exactly 14 568 rows; stdout prints the `config: … ✓ matches output/model` line, then `SUCCESS RATE: xx.xx%` + per-domain/per-class breakdown + confusion matrix + `skipped: 0 undecodable`; `evaluation.txt` and (empty) `skipped-images.log` written; wall time ≤ 60 s; reruns are deterministic (same file, same rate) |
 | **M6** | Robustness & polish + the config guard | `--help`, missing-model error message, **a deliberately truncated JPEG is skipped, warned about, listed in `skipped-images.log`, and excluded from the success rate without aborting**, `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty; **train → edit `activation: relu → sigmoid` in the YAML → `--classify` must exit 1 naming `architecture.activation`, and `--classify --config output/model/network.yaml` must succeed with the original success rate; then retrain with `sigmoid` and classify normally — both functions must be trainable end-to-end without touching Go code; one 3-epoch smoke run with `lr_schedule: cosine` and one with `cosine_warmup` must train without error and report the schedule on stdout** |
 | **M7** (stretch) | `--export-json`/`--import-json`, tensor cache, `domain-holdout` split, `layer_norm`/`dropout` ablations | JSON round-trip: `--import-json` + `--classify` reproduces the same success rate bit-for-bit |
+
+### 10.1 Evidence for the finished milestones (measured 2026-12-09)
+
+| Milestone | What was run | Result |
+| --- | --- | --- |
+| M0 | `git ls-files` | `.gitignore`, `README.md`, `SPEC.md`, `config/network.yaml`, `go.mod`, `go.sum` and the Go sources; nothing under `assets/` or `output/` |
+| M1 | `go test ./config` | every activation name in §5.1 maps to the exact `activation.Type*` constant; unknown and underscored names return an **error** instead of the `activation.FromName` panic; `lr_schedule` enum + `lr_min ≥ learning_rate` refusal; fingerprints independent of YAML order, comments and file path; `GraphFingerprint` moves exactly when a §5.3 key moves |
+| M2 | `go test ./imagex`, `go test -bench` | 80×60 BMP → 2 700 floats in [0, 1]; 3 750×3 750 JPEG → same length; white → 1.0, black → 0.0, mid-grey under `meanStd` → 0.0 within 1/255; decoder chosen by **magic bytes** (a PNG named `.bmp` still decodes, a truncated JPEG returns a decode error rather than "unsupported"); 13 750 BMP/s single-threaded |
+| M3 | `./mlp --split-data`, `--dry-run`, and `--force` twice over the real 36 414-image tree | `36414 / 36414 decoded_ok`, `failed=0`; 21 846 / 14 568 files; 3 641 / 2 428 per class; real photos 1 005 train / 729 test; `assets/` untouched (36 414 files before and after); the `--force` rebuild produced a **byte-identical** `split-manifest.csv` (sha256 `597c7b4e26ea…b69db41f` across runs and across a rebuild); 48.7 s ≤ 3 min |
+| M3 guard rails | re-run without `--force`; a class holding only an undecodable file; `output/` placed inside `paths.images`; `split.strategy: domain-holdout` | exit 1 naming `--force`; exit 1 "the split would not work"; skipped with a warning naming the directory; exit 1 "domain-holdout is not implemented yet" (it is M7) rather than a silent substitution |
+
+Deviations from the letter of §3.2, all deliberate and documented there: the split ranks by a per-sample
+hash (step 4); the clobber guard runs before the decode pass and `--force` empties the two trees (step 7);
+`--split-data` accepts `--domain-marker NAME` (default `3500`) so the synthetic/photo split of the report
+stays right if the dataset is ever re-laid-out.
 
 Test strategy: unit tests for `config`, `imagex`, `split` (pure, fast, no GoMLX); one `modelx`
 integration test that trains the tiny net `[] → 6` (logistic regression, 60 synthetic samples, 5 epochs)
@@ -732,7 +769,7 @@ that single test guards §6's five API gotchas and §7's reload path.
 | MLP on 2 700 raw pixels may under-fit the subtle class 3 vs 4 difference | confusion matrix + worst-pairs report makes it visible; the YAML makes `hidden_layers: [512,256,128]` a one-line experiment; `layer_norm`/`dropout` already in the config surface |
 | **`activation` (or `normalize`/`resample`) edited after training → `--classify` scores the wrong graph, silently**: the shapes match, so GoMLX loads the weights happily and the accuracy just collapses | §5.3: `--classify` recomputes `GraphFingerprint` from the live config and compares it with `output/model/config.sha256`; on a difference it exits 1 naming the keys and offering `--config output/model/network.yaml` (the copy written by `--train`); `none`/`swiglu` also warn (linear collapse / 2× width) |
 | Config drift between `--train` and `--classify` (e.g. 30×30 vs 32×32, reordered `classes.txt`) | same guard: stored `network.yaml` + `config.sha256` + `preprocess.txt` + `classes.txt`; mismatch ⇒ hard error unless `--force` |
-| GoMLX API churn (v0.28.x moves fast: `retrain` → `ml/train`, `simplego` → `gobackend`) | pin `v0.28.47` in `go.mod`/`go.sum`; the five verified call signatures live in §6 so an upgrade is a diff, not an archaeology dig |
+| GoMLX API churn (v0.28.x moves fast: `retrain` → `ml/train`, `simplego` → `gobackend`) | pin `v0.28.48` in `go.mod`/`go.sum` (verified 2026-12-09: `go mod tidy` moves v0.28.47 → v0.28.48 and `diff -r` of `ml/train`, `ml/train/optimizer/cosineschedule`, `ml/layers`, `ml/layers/activation`, `ml/model` between the two module trees is **empty**, so the §6 recipe applies unchanged); the five verified call signatures live in §6 so an upgrade is a diff, not an archaeology dig |
 | Checkpoint contains optimizer + metric variables with UUID names | verified harmless on load; `--export-json` filters to `/model/**` only |
 | Unicode class names (`straße`, `ähren`) | names are NFC on disk; comparisons are byte-wise; tests include `Vorfahrtsstraße`; CSV is UTF-8 |
 | 236 MB resident training tensor + 22.8 MB binary | fits easily; still log peak RSS at the end of `--train` |
@@ -745,6 +782,8 @@ that single test guards §6's five API gotchas and §7's reload path.
 2. **Aspect ratio** — 80×60 and 3 750×3 750 are both *stretched* to 30×30 (that is what "always
    normalized in dimensions" asks for); `pad_square: true` is the escape hatch.
 3. **Copies, not moves** — `assets/` stays untouched; the 40 % bucket is *duplicates* of source files.
+   A sample's identity is its **path relative to `paths.images`**, never its file name: `X-10Y-20.bmp`
+   exists in dozens of classes, so a name-based manifest, log or split decision would be ambiguous (§3.2).
 4. **`--classify` scores the whole 40 % set** in one run (that is the requested success rate); no
    per-image CLI mode in v1.
 5. **Model format** — native GoMLX checkpoint as canonical, JSON export as opt-in (§7).

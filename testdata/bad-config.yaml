@@ -1,0 +1,16 @@
+# Used by main_test.go: valid YAML, impossible value. The error has to name the key.
+schema_version: 1
+architecture:
+  hidden_layers: [256, 128]
+  output_neurons: 6
+  activation: tanh-ish
+image:
+  width: 30
+  height: 30
+  channels: 3
+paths:
+  images: assets/images
+  output: output
+  training_data: output/training-data
+  to_be_classified_data: output/to-be-classified-data
+  model: output/model
