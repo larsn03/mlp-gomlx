@@ -20,9 +20,11 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"mlp-gomlx/config"
 	"mlp-gomlx/modelx"
+	"mlp-gomlx/report"
 	"mlp-gomlx/split"
 )
 
@@ -83,7 +85,7 @@ const usage = `mlp — GoMLX traffic-sign classifier
 Usage:
   ./mlp --split-data   [--config F] [--force] [--dry-run]
   ./mlp --train        [--config F] [--model-dir D] [--resume]
-  ./mlp --classify     [--config F] [--model-dir D] [--limit N] [--out F] [--force]
+  ./mlp --classify     [--config F] [--model-dir D] [--limit N] [--force] [--out F] [--json F]
   ./mlp --help | --version
 
 Files and directories (paths.* in the config):
@@ -104,8 +106,9 @@ const flagHelpSuffix = `Flags
   --dry-run       --split-data: plan and validate, write nothing
   --model-dir D   checkpoint directory (default paths.model)
   --resume        --train: continue from the latest checkpoint in the model dir
-  --limit N       --classify: only the first N images (0 = all)
+  --limit N       --classify: score N images spread over the tree, as a smoke test (0 = all)
   --out F         --classify: evaluation file to write instead of output/evaluation.txt
+  --json F        --classify: also write the evaluation as JSON (ablation tables, CI diffs)
 
 Exit codes
   0  the command did what it was told
@@ -319,12 +322,15 @@ func formatFloat(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) 
 
 // --- --classify (milestone M5) ------------------------------------------------------------------------
 
+// cmdClassify rebuilds the graph from the live config, checks it against the fingerprint the checkpoint
+// carries (§5.3), scores output/to-be-classified-data and prints the success rate (§3.4).
 func cmdClassify(args []string) int {
 	fs := newFlagSet("classify")
 	configPath := fs.String("config", config.DefaultPath, "config file")
 	modelDir := fs.String("model-dir", "", "model directory (default paths.model)")
-	limit := fs.Int("limit", 0, "classify only the first N images (0 = all)")
+	limit := fs.Int("limit", 0, "score only N images, spread over the tree (smoke test; 0 = all)")
 	out := fs.String("out", "", "write the evaluation here instead of output/evaluation.txt")
+	jsonOut := fs.String("json", "", "also write a machine-readable evaluation here (e.g. output/evaluation.json)")
 	force := fs.Bool("force", false, "score anyway even if the config no longer matches the checkpoint")
 	if !parseFlags(fs, args) {
 		return exitBadUsage
@@ -334,14 +340,188 @@ func cmdClassify(args []string) int {
 		fmt.Fprintf(os.Stderr, "mlp: %v\n", err)
 		return exitBadUsage
 	}
-	_ = modelDir
-	_ = limit
-	_ = out
-	_ = force
+	classes, err := loadClasses(cfg)
+	if err != nil {
+		return fail(err)
+	}
+	dir := *modelDir
+	if dir == "" {
+		dir = cfg.ModelDir()
+	}
+	backend, err := modelx.Backend()
+	if err != nil {
+		return fail(err)
+	}
+
 	fmt.Println(versionLine())
-	fmt.Println("config:", cfg.String())
-	fmt.Fprintln(os.Stderr, "mlp --classify: not implemented yet — milestone M5 of SPEC.md §10")
-	return exitBadUsage
+	fmt.Printf("config: %s params=%d classes=%d backend=%q\n",
+		cfg.String(), cfg.ParameterCount(), len(classes), backend.Name())
+	fmt.Printf("labels: %s\n", strings.Join(classes, " | "))
+	for _, note := range cfg.ActivationNotes() {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", note)
+	}
+
+	guard, code := configGuard(cfg, dir, classes, *force)
+	if code != exitOK {
+		return code
+	}
+
+	ctx, stop := signalContext()
+	defer stop()
+
+	printer := newProgressPrinter()
+	cls, err := modelx.Classify(ctx, modelx.InferOptions{
+		Cfg:      cfg,
+		Classes:  classes,
+		ModelDir: dir,
+		Limit:    *limit,
+		Progress: func(done, total int) { printer.handle("decode", done, total) },
+	})
+	printer.finish()
+	if err != nil && cls == nil {
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr, "mlp: interrupted")
+			return exitFailed
+		}
+		return fail(err)
+	}
+	if err != nil {
+		// A batch failed half way through: the rows scored so far are still worth reporting, but the
+		// headline number would be a partial one, so it is an error rather than a result.
+		fmt.Fprintf(os.Stderr, "mlp: %v\n", err)
+	}
+
+	opts := report.Options{
+		ConfigPath: cfg.Source,
+		TrainedDir: dir,
+		LoadedDir:  cls.ModelDir,
+		Checkpoint: cls.Checkpoint,
+		Guard:      guard,
+		Labels:     classes,
+		Started:    time.Now(),
+		Limit:      cls.Limit,
+		Backend:    backend.Name(),
+	}
+	// The console already got the version line at the top of the run; evaluation.txt is a standalone
+	// artifact, so it carries its own.
+	summary := report.Summary(opts, cls, cfg)
+	fileText := versionLine() + "\n" + summary
+
+	evalPath := *out
+	if evalPath == "" {
+		evalPath = filepath.Join(cfg.OutputDir(), "evaluation.txt")
+	}
+	if err := report.Files(filepath.Dir(evalPath), cls, fileText); err != nil {
+		return fail(err)
+	}
+	if evalPath != filepath.Join(filepath.Dir(evalPath), "evaluation.txt") {
+		if err := os.WriteFile(evalPath, []byte(fileText), 0o644); err != nil {
+			return fail(err)
+		}
+	}
+	if *jsonOut != "" {
+		if err := report.JSON(*jsonOut, cls, opts); err != nil {
+			return fail(err)
+		}
+	}
+
+	fmt.Print("\n" + summary)
+	wrote := []string{
+		filepath.Join(cfg.OutputDir(), "evaluation.txt"),
+		filepath.Join(cfg.OutputDir(), "classify.log"),
+		filepath.Join(cfg.OutputDir(), "skipped-images.log"),
+	}
+	if *jsonOut != "" {
+		wrote = append(wrote, *jsonOut)
+	}
+	if *out != "" {
+		wrote = append(wrote, *out)
+	}
+	fmt.Printf("wrote:\n  %s\n", strings.Join(wrote, "\n  "))
+
+	if cls.Total == 0 {
+		// Nothing could be scored: that is a run that proved nothing, not a 0% model.
+		fmt.Fprintln(os.Stderr, "mlp: no image in "+cfg.ClassifiedDataDir()+" could be decoded — nothing was scored")
+		return exitFailed
+	}
+	return exitOK
+}
+
+// configGuard is the §5.3 check. It prints what it found and returns the lines the evaluation should carry,
+// plus the exit code to use (a mismatch without --force stops the run before a second of GPU-free matrix
+// multiplying is wasted).
+func configGuard(cfg *config.Config, modelDir string, classes []string, force bool) ([]string, int) {
+	stored, live, err := cfg.CheckGraph(modelDir, classes)
+	if errors.Is(err, os.ErrNotExist) {
+		warn := fmt.Sprintf("%s has no config.sha256, so the config cannot be verified against these weights",
+			modelDir)
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
+		return []string{fmt.Sprintf("config:  %s cannot be verified (no config.sha256)", modelDir)}, exitOK
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mlp: %v\n", err)
+		return nil, exitFailed
+	}
+	fmt.Printf("config:  %s graph %s\n", filepath.Join(modelDir, "config.sha256"), shortHash(stored.Graph))
+	if stored.Graph == live.Graph {
+		return []string{
+			fmt.Sprintf("config:  %s matches %s (graph %s)", cfg.Source, modelDir, shortHash(live.Graph)),
+			fmt.Sprintf("trained: %s · graph %s", modelDir, shortHash(stored.Graph)),
+		}, exitOK
+	}
+	fmt.Printf("config:  %s graph %s MISMATCH\n", cfg.Source, shortHash(live.Graph))
+
+	// The model directory holds the config the weights were trained with, so the diagnosis can name the keys
+	// rather than shrug (§5.3).
+	trainedClasses := readClassesFile(filepath.Join(modelDir, "classes.txt"))
+	if trainedClasses == nil {
+		trainedClasses = classes
+	}
+	trained, terr := config.Load(filepath.Join(modelDir, "network.yaml"), nil)
+	if terr == nil {
+		for _, line := range config.GraphDiffValues(trained, cfg, trainedClasses, classes) {
+			fmt.Printf("changed: %s\n", line)
+		}
+	} else if !errors.Is(terr, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", terr)
+	}
+
+	lines := []string{
+		fmt.Sprintf("config:  %s graph %s ≠ trained graph %s", cfg.Source, shortHash(live.Graph), shortHash(stored.Graph)),
+	}
+	if force {
+		fmt.Fprintln(os.Stderr, "warning: these weights were trained with a different network or preprocessing "+
+			"than the live config; --force, so they are being scored anyway")
+		return lines, exitOK
+	}
+	fmt.Fprintln(os.Stderr, "warning: these weights were trained with a different network or preprocessing than "+
+		cfg.Source+" now describes; scoring them would print a meaningless number")
+	fmt.Fprintln(os.Stderr, "mlp: run ./mlp --train again, or pass --force to classify anyway")
+	return lines, exitFailed
+}
+
+// shortHash keeps a sha256 out of the way of a readable console line; the full value stays in config.sha256.
+func shortHash(hex string) string {
+	if len(hex) <= 8 {
+		return hex
+	}
+	return hex[:8]
+}
+
+// readClassesFile is readClasses-or-nil: the model directory is supposed to carry its own classes.txt, and
+// a missing one only costs the diff its label-order row.
+func readClassesFile(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // --- small CLI helpers -------------------------------------------------------------------------------

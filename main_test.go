@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,18 +82,17 @@ func TestUsageAndVersion(t *testing.T) {
 	}
 }
 
-// TestMilestonesNotYetImplemented pins the honest state of the build: a command whose milestone is not
-// implemented parses its flags and says which milestone it is waiting for, rather than printing a number
-// it cannot compute. As each milestone lands its entry comes out of this list.
-func TestMilestonesNotYetImplemented(t *testing.T) {
-	for _, tc := range []struct{ cmd, milestone string }{{"classify", "M5"}} {
-		code, _, stderr := captureStd(t, func() int {
-			return run([]string{"--" + tc.cmd, "--config", "config/network.yaml"})
-		})
-		if code != exitBadUsage || !strings.Contains(stderr, tc.milestone) ||
-			!strings.Contains(stderr, "SPEC.md §10") {
-			t.Errorf("--%s = exit %d, stderr %q, want a %s reference pointing at SPEC.md §10",
-				tc.cmd, code, stderr, tc.milestone)
+// TestStretchCommandsAreRefused pins the other half of the honesty rule: the commands that are still on the
+// wish list (milestone M7 in SPEC.md §10) must be refused as unknown commands, exit 2. A flag that is
+// accepted and then does nothing is worse than one that does not exist, because the user sees no output at
+// all and assumes there was nothing to do.
+func TestStretchCommandsAreRefused(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, name := range []string{"--export-json", "--import-json", "--cache", "--train-from-cache"} {
+		code, _, stderr := captureStd(t, func() int { return run([]string{name}) })
+		if code != exitBadUsage || !strings.Contains(stderr, "unknown command") {
+			t.Errorf("%s = exit %d, want exit %d and \"unknown command\":\n%s", name, code, exitBadUsage, stderr)
 		}
 	}
 }
@@ -608,4 +610,351 @@ func checkpointPairs(t *testing.T, dir string) []string {
 		out = append(out, base)
 	}
 	return out
+}
+
+// --- --classify (milestone M5) --------------------------------------------------------------------------
+
+// trainTinyModel splits and trains the three-class fixture in a fresh temp directory and returns both the
+// directory and its config path, so a --classify test starts where a real user starts: weights in
+// output/model, held-out images in output/to-be-classified-data, live config on disk.
+func trainTinyModel(t *testing.T) (dir, cfgPath string) {
+	t.Helper()
+	dir = t.TempDir()
+	t.Chdir(dir)
+	writeTrainFixture(t, filepath.Join(dir, "assets", "images"))
+	cfgPath = writeCfg(t, dir, trainCfgYAML)
+
+	if code, _, stderr := captureStd(t, func() int {
+		return run([]string{"--split-data", "--config", cfgPath})
+	}); code != exitOK {
+		t.Fatalf("--split-data = exit %d: %s", code, stderr)
+	}
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--train", "--config", cfgPath})
+	})
+	if code != exitOK {
+		t.Fatalf("--train = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+	return dir, cfgPath
+}
+
+// csvRead parses one CSV line, so the tests check the file the way a reader would open it.
+func csvRead(line string) ([]string, error) {
+	return csv.NewReader(strings.NewReader(line)).Read()
+}
+
+// manifestCount counts the rows of split-manifest.csv whose split column is want.
+func manifestCount(t *testing.T, dir, want string) int {
+	t.Helper()
+	var n int
+	for _, ln := range splitNonEmpty(readFile(t, filepath.Join(dir, "output", "split-manifest.csv")))[1:] {
+		if fields := strings.Split(ln, ","); len(fields) == 4 && fields[3] == want {
+			n++
+		}
+	}
+	return n
+}
+
+// successRate reads the "success rate: C/T = P%" line. Spaces are stripped first because the numbers are
+// printed with a thousands separator on the real dataset (§3.4).
+func successRate(t *testing.T, transcript string) (correct, total int) {
+	t.Helper()
+	for _, ln := range strings.Split(transcript, "\n") {
+		ln = strings.ReplaceAll(strings.TrimSpace(ln), " ", "")
+		if !strings.HasPrefix(ln, "successrate:") {
+			continue
+		}
+		if _, err := fmt.Sscanf(ln, "successrate:%d/%d", &correct, &total); err != nil {
+			t.Fatalf("cannot parse the success rate from %q: %v", ln, err)
+		}
+		return correct, total
+	}
+	t.Fatalf("no success rate line in:\n%s", transcript)
+	return 0, 0
+}
+
+func TestClassifyEndToEnd(t *testing.T) {
+	dir, cfgPath := trainTinyModel(t)
+
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath, "--json", "output/evaluation.json"})
+	})
+	if code != exitOK {
+		t.Fatalf("--classify = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+
+	// 1. The console gets the whole §3.4 block, and the config guard says it checked.
+	for _, want := range []string{
+		"config:  ", "matches", "labels:", "per class:", "per domain:",
+		"confusion matrix", "skipped images: 0", "timing:",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("--classify stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	testCount := manifestCount(t, dir, "test") // 5 per class × 3 classes for this fixture
+	correct, total := successRate(t, stdout)
+	if total != testCount {
+		t.Errorf("success rate denominator = %d, want every held-out image (%d)", total, testCount)
+	}
+	if correct*2 < total {
+		t.Errorf("--classify scored %d/%d, want the separable fixture learned (≥ half)", correct, total)
+	}
+
+	// 2. The best checkpoint is what got loaded, not the newest one in the model directory (§3.3 step 4).
+	modelDir := filepath.Join(dir, "output", "model")
+	best := checkpointPairs(t, filepath.Join(modelDir, "best"))
+	if len(best) != 1 {
+		t.Fatalf("best/ holds %d checkpoints, want 1", len(best))
+	}
+	var loaded string
+	for _, ln := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(ln, "model:") {
+			loaded = ln
+		}
+	}
+	if !strings.Contains(loaded, filepath.Join("output", "model", "best")) ||
+		!strings.Contains(loaded, filepath.Base(best[0])) {
+		t.Errorf("--classify loaded from the wrong place, want %s in best/:\n%s", filepath.Base(best[0]), loaded)
+	}
+
+	// 3. evaluation.txt holds the same numbers the console printed, plus the version line that makes the
+	//    file a standalone artifact (§3.4 step 5).
+	evalTxt := readFile(t, filepath.Join(dir, "output", "evaluation.txt"))
+	for _, want := range []string{"success rate:", "confusion matrix", versionLine()} {
+		if !strings.Contains(evalTxt, want) {
+			t.Errorf("evaluation.txt lacks %q:\n%s", want, evalTxt)
+		}
+	}
+	if _, totalTxt := successRate(t, evalTxt); totalTxt != total {
+		t.Errorf("evaluation.txt scored %d images, console said %d", totalTxt, total)
+	}
+
+	// 4. classify.log: one row per image, with the expected label taken from the folder (§3.4 step 4).
+	rows := splitNonEmpty(readFile(t, filepath.Join(dir, "output", "classify.log")))
+	if rows[0] != "image,domain,expected,predicted,correct,confidence,probs" {
+		t.Errorf("classify.log header = %q", rows[0])
+	}
+	if len(rows)-1 != testCount {
+		t.Errorf("classify.log holds %d rows, want %d", len(rows)-1, testCount)
+	}
+	for _, ln := range rows[1:] {
+		fields, err := csvRead(ln)
+		if err != nil {
+			t.Fatalf("classify.log row %q: %v", ln, err)
+		}
+		if len(fields) != 7 {
+			t.Fatalf("classify.log row %q is not seven CSV fields", ln)
+		}
+		if class := strings.SplitN(fields[0], "/", 2)[0]; fields[2] != class {
+			t.Errorf("classify.log row %s claims expected %q, its folder says %q", fields[0], fields[2], class)
+		}
+		if fields[1] != "synthetic" && fields[1] != "photo" {
+			t.Errorf("classify.log row %s has domain %q, want synthetic or photo", fields[0], fields[1])
+		}
+		if fields[3] == "" || fields[5] == "" {
+			t.Errorf("classify.log row %s lacks a prediction or a confidence", ln)
+		}
+		if strings.Count(fields[6], ",") != 2 {
+			t.Errorf("classify.log row %s should hold three softmax scores, got %q", ln, fields[6])
+		}
+	}
+	if got := splitNonEmpty(readFile(t, filepath.Join(dir, "output", "skipped-images.log"))); len(got) != 1 {
+		t.Errorf("skipped-images.log should hold only its header, got:\n%s", strings.Join(got, "\n"))
+	}
+
+	// 5. --json carries the same numbers in a form a script can diff (§3.4).
+	var doc struct {
+		SuccessRate float64 `json:"success_rate"`
+		Total       int     `json:"total"`
+		Correct     int     `json:"correct"`
+		PerClass    []struct {
+			Label string `json:"label"`
+			Total int    `json:"total"`
+		} `json:"per_class"`
+	}
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(dir, "output", "evaluation.json"))), &doc); err != nil {
+		t.Fatalf("evaluation.json: %v", err)
+	}
+	if doc.Total != total || doc.Correct != correct {
+		t.Errorf("evaluation.json says %d/%d, console said %d/%d", doc.Correct, doc.Total, correct, total)
+	}
+	var perClass int
+	for _, b := range doc.PerClass {
+		perClass += b.Total
+	}
+	if perClass != total {
+		t.Errorf("per_class totals %d, want %d", perClass, total)
+	}
+
+	// 6. --limit is a smoke test: fewer rows, still a valid report.
+	code, stdout, stderr = captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath, "--limit", "3"})
+	})
+	if code != exitOK {
+		t.Fatalf("--classify --limit 3 = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+	if _, limited := successRate(t, stdout); limited > 3 || limited == 0 {
+		t.Errorf("--limit 3 scored %d images", limited)
+	}
+	if !strings.Contains(stdout, "--limit 3") {
+		t.Errorf("--limit must be visible in the report, so a partial run cannot be read as the real one:\n%s", stdout)
+	}
+}
+
+func TestClassifyConfigGuard(t *testing.T) {
+	dir, cfgPath := trainTinyModel(t)
+	outDir := filepath.Join(dir, "output")
+
+	// 1. A knob that only changes training must not stop --classify: the weights are still the graph the
+	//    live config describes (§5.3).
+	retrainOnly := strings.Replace(trainCfgYAML, "  learning_rate: 0.05", "  learning_rate: 0.2", 1)
+	retrainOnly = strings.Replace(retrainOnly, "  epochs: 12", "  epochs: 40", 1)
+	writeCfg(t, dir, retrainOnly)
+	if code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath})
+	}); code != exitOK || !strings.Contains(stdout, "matches") {
+		t.Errorf("--classify after a training-only change = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+
+	// 2. Replacing relu with sigmoid renumbers what the hidden layer means: the run must stop, name the key,
+	//    and say what to do about it.
+	writeCfg(t, dir, strings.Replace(trainCfgYAML, "activation: relu", "activation: sigmoid", 1))
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath})
+	})
+	if code != exitFailed {
+		t.Errorf("--classify after an activation change = exit %d, want %d:\n%s", code, exitFailed, stdout)
+	}
+	for _, want := range []string{"MISMATCH", "changed: architecture.activation", "./mlp --train again", "--force"} {
+		if !strings.Contains(stdout+stderr, want) {
+			t.Errorf("the mismatch report lacks %q:\n%s\n%s", want, stdout, stderr)
+		}
+	}
+
+	// 3. --force scores anyway and says so, because the operator may know the mismatch is harmless.
+	code, stdout, stderr = captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath, "--force"})
+	})
+	if code != exitOK {
+		t.Errorf("--classify --force = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+	if _, total := successRate(t, stdout); total == 0 {
+		t.Errorf("--force produced no score:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "--force") {
+		t.Errorf("--force must be admitted out loud:\n%s", stderr)
+	}
+	if !strings.Contains(stdout, "MISMATCH") {
+		t.Errorf("--force still has to print the mismatch it ignored:\n%s", stdout)
+	}
+
+	// 4. The documented way out, besides --force, is to classify with the config the weights were trained
+	//    with — the copy --train left in the model directory. It has to work, or the guard would be a wall.
+	stored := filepath.Join(dir, "output", "model", "network.yaml")
+	code, stdout, stderr = captureStd(t, func() int {
+		return run([]string{"--classify", "--config", stored})
+	})
+	if code != exitOK || !strings.Contains(stdout, "matches") {
+		t.Errorf("--classify --config output/model/network.yaml = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+
+	// 5. A different label order is the other silent killer: the output neurons keep their numbers but mean
+	//    something else, so it must trip the guard too.
+	if err := os.WriteFile(filepath.Join(outDir, "classes.txt"), []byte("alpha\ncharlie\nbravo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCfg(t, dir, trainCfgYAML)
+	code, stdout, stderr = captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath})
+	})
+	if code != exitFailed || !strings.Contains(stdout+stderr, "classes") {
+		t.Errorf("--classify with a reordered classes.txt = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+}
+
+func TestClassifySkipsUndecodable(t *testing.T) {
+	dir, cfgPath := trainTinyModel(t)
+
+	// Corrupt one held-out image: a truncated file is exactly the real-world case §3.4 step 3 covers.
+	testDir := filepath.Join(dir, "output", "to-be-classified-data")
+	var victim string
+	err := filepath.WalkDir(testDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return err
+		}
+		victim = p
+		return filepath.SkipAll
+	})
+	if err != nil && !errors.Is(err, filepath.SkipAll) {
+		t.Fatal(err)
+	}
+	if victim == "" {
+		t.Fatalf("no held-out image under %s", testDir)
+	}
+	if err := os.WriteFile(victim, []byte("\x89PNG\r\n\x1a\n truncated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(testDir, victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath})
+	})
+	if code != exitOK {
+		t.Fatalf("--classify with a corrupt image = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+
+	// The image is logged with its class and the stage that failed...
+	skipped := splitNonEmpty(readFile(t, filepath.Join(dir, "output", "skipped-images.log")))
+	if len(skipped) != 2 {
+		t.Fatalf("skipped-images.log =\n%s", strings.Join(skipped, "\n"))
+	}
+	if skipped[0] != "image,expected,domain,stage,error" {
+		t.Errorf("skipped-images.log header = %q", skipped[0])
+	}
+	if !strings.Contains(skipped[1], rel) || !strings.Contains(skipped[1], ",decode,") {
+		t.Errorf("skipped-images.log row %q should name %s and the decode stage", skipped[1], rel)
+	}
+
+	// ... announced on the console...
+	if !strings.Contains(stdout, "skipped images: 1") {
+		t.Errorf("the console should count the skipped image:\n%s", stdout)
+	}
+
+	// ... and left out of the denominator, so 92% of what could be read is not silently diluted.
+	correct, total := successRate(t, stdout)
+	if want := manifestCount(t, dir, "test") - 1; total != want {
+		t.Errorf("success rate denominator = %d, want %d (the unreadable image must not count)", total, want)
+	}
+	if correct > total {
+		t.Errorf("%d correct out of %d", correct, total)
+	}
+	if rows := splitNonEmpty(readFile(t, filepath.Join(dir, "output", "classify.log"))); len(rows)-1 != total {
+		t.Errorf("classify.log holds %d rows, want %d", len(rows)-1, total)
+	}
+}
+
+func TestClassifyNeedsATrainedModel(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeTrainFixture(t, filepath.Join(dir, "assets", "images"))
+	cfgPath := writeCfg(t, dir, trainCfgYAML)
+	if code, _, stderr := captureStd(t, func() int {
+		return run([]string{"--split-data", "--config", cfgPath})
+	}); code != exitOK {
+		t.Fatalf("--split-data = exit %d: %s", code, stderr)
+	}
+
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--classify", "--config", cfgPath})
+	})
+	if code == exitOK {
+		t.Fatalf("--classify without --train succeeded:\n%s", stdout)
+	}
+	if !strings.Contains(stdout+stderr, "./mlp --train") {
+		t.Errorf("the error should say what to run first:\n%s\n%s", stdout, stderr)
+	}
 }

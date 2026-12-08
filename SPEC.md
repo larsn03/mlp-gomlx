@@ -218,46 +218,92 @@ output/
 6. Training restarts from scratch unless `--resume`: a checkpoint Handler silently loads whatever it finds
    in the directory when it is built, so a stale tree would otherwise seed a "fresh" run (§6 gotcha 13).
 
-### 3.4 `--classify`
+### 3.4 `--classify` (shipped)
 
-1. **Load `config/network.yaml` through the exact same code path as `--train`** (`config.Load`), then
-   compare its fingerprint with `output/model/config.sha256`; a difference in anything that changes the
-   graph or the inputs (`architecture.activation`, `hidden_layers`, `output_neurons`, `bias`, `layer_norm`,
-   `image.*`) → refuse with the list of differing keys + "retrain or use the stored config", unless
-   `--force` (§5.3).
-2. Build the inference graph **from that config** — same activation function, same layers — load the
-   checkpoint named by `checkpoint-latest.txt`, and build a read-only inference `Exec`.
-3. Stream the to-be-classified images through the same normalisation pipeline (§4) in batches of
-   `inference.batch_size` (default 128) — decode workers in parallel (§8), arg-max over the 6 logits,
-   softmax for confidence. An image that cannot be decoded **never aborts the run**: it is appended to
-   `output/skipped-images.log` (`relpath, domain, stage, error`), counted in a `skipped:` line, and left
-   out of the success-rate denominator. Because `--split-data` already decoded the whole tree (§3.2) the
-   list is empty in practice; a non-empty list here means the data changed after the split — the log line
-   says so. `--limit N` stops after N images (smoke tests) and is reported as `limit: N`.
-4. Write `output/classify.log` — one line per image, CSV, in stable (class, path) order:
+Rebuilds the graph from the live config, checks it against the checkpoint, and scores
+`output/to-be-classified-data`. The whole run takes **26 s** on this machine (§8) and the block below is
+`output/evaluation.txt` verbatim — measured, not a sketch:
+
+```
+mlp 0.1.0-dev · GoMLX v0.28.48 · 1.27.4 linux/amd64 · git 1b6685abf2 2026-12-08
+model:   output/model/best · checkpoint-n0000009-20261208-194644-step-00017784.json
+config:  config/network.yaml matches output/model (graph 15d9dcde)
+trained: output/model · graph 15d9dcde
+labels:  Fahrtrichtung links | Fahrtrichtung rechts | Stop | Vorfahrt gewähren | Vorfahrt von rechts | Vorfahrtsstraße
+started: 2026-12-08T20:23:20+01:00
+
+success rate: 13 399/14 568 = 91.98%
+
+per class:
+  Fahrtrichtung links    2 013/2 428    82.9%
+  Fahrtrichtung rechts   2 148/2 428    88.5%
+  Stop                   2 209/2 428    91.0%
+  Vorfahrt gewähren      2 388/2 428    98.4%
+  Vorfahrt von rechts    2 274/2 428    93.7%
+  Vorfahrtsstraße        2 367/2 428    97.5%
+per domain:
+  synthetic (bmp crops)  12 739/13 839   92.1%
+  real photos               660/729      90.5%
+  (the headline is the mix of both domains — the two are not comparable, SPEC.md §2)
+
+confusion matrix (rows=expected, cols=predicted; labels in classes.txt order):
+                            0      1      2      3      4      5   total
+Fahrtrichtung links     2 013    400      0     11      3      1   2 428
+Fahrtrichtung rechts      266  2 148      0     10      2      2   2 428
+Stop                        0      0  2 209    175     44      0   2 428
+Vorfahrt gewähren           0      0     37  2 388      3      0   2 428
+Vorfahrt von rechts         0      0     10    144  2 274      0   2 428
+Vorfahrtsstraße             0      0      0     60      1  2 367   2 428
+
+worst 10 confusions: (Fahrtrichtung links → Fahrtrichtung rechts) 400×, (Fahrtrichtung rechts → Fahrtrichtung links) 266×, (Stop → Vorfahrt gewähren) 175×, (Vorfahrt von rechts → Vorfahrt gewähren) 144×, (Vorfahrtsstraße → Vorfahrt gewähren) 60×, (Stop → Vorfahrt von rechts) 44×, (Vorfahrt gewähren → Stop) 37×, (Fahrtrichtung links → Vorfahrt gewähren) 11×, (Fahrtrichtung rechts → Vorfahrt gewähren) 10×, (Vorfahrt von rechts → Stop) 10×
+
+skipped images: 0
+timing:  decode 23.1s · inference 2.8s · total 26.0s
+backend: Go Backend · image 30x30x3 · batch 128 · workers 8
+```
+
+What happens, in order:
+
+1. **Config guard** (§5.3), before a single image is decoded. Three outcomes:
+   * `output/model/config.sha256` matches → `config: … matches output/model (graph 15d9dcde)` and go on;
+   * the file is missing (a checkpoint from before the guard) → warn and go on;
+   * it disagrees → print both hashes, print `changed: architecture.activation: "relu" → "sigmoid"` for
+     every YAML key that differs (read from `output/model/network.yaml`, the copy `--train` left next to
+     the weights), then exit **1** with "run ./mlp --train again, or pass --force". `--force` prints the
+     same report and continues, admitting on stderr that it is ignoring the mismatch.
+2. **Checkpoint selection.** `output/model/best` first, then `output/model` — `--train` records the best
+   epoch there and, on this dataset, the best epoch is not the last one (§3.3). A directory with no
+   checkpoint is an error naming `./mlp --train`, not a silent run on random weights.
+3. **The graph is built by the same `modelx.Model.Fn` the trainer used** (`model.NewExec1`), so the
+   activation, layer widths and label order come from the YAML and cannot drift (§5.1). Nobody marks the
+   inference graph as training, so GoMLX keeps dropout and layer norm in inference mode
+   (`model.Store.IsTraining` returns false unless the trainer set it).
+4. **Decode and score.** `modelx.Load` walks the tree with `inference.workers` decoders and
+   `imagex` normalisation identical to training (§4); batches of `inference.batch_size` go through the
+   `Exec`; arg-max decides, softmax gives the confidence. A file no decoder can read is collected with its
+   class and domain, listed in `output/skipped-images.log`, counted on the console
+   (`skipped images: 1`), and **left out of the denominator**. `--limit N` strides N images out of the
+   tree rather than taking the alphabetically first ones, and says so in the report
+   (`--limit 3: only part of the tree was scored`), so a smoke test cannot be mistaken for the real
+   number.
+5. **Files.** `output/classify.log` is CSV in stable (class, path) order — a reviewer can grep
+   `,false,` for the mistakes and read the six scores:
 
    ```
    image,domain,expected,predicted,correct,confidence,probs
-   Stop/+2/80x60+3/X-10Y-70.bmp,synthetic,Stop,Stop,true,0.981,"0.002,0.004,0.981,0.005,0.004,0.004"
-   Vorfahrt von rechts/3500/X10Y20.jpg,photo,Vorfahrt von rechts,Vorfahrt gewähren,false,0.612,"…"
+   Fahrtrichtung links/+1/80x60+1/X-20Y-80.bmp,synthetic,Fahrtrichtung links,Fahrtrichtung rechts,false,0.5164,"0.4836,0.5164,0.0000,0.0000,0.0000,0.0000"
+   Fahrtrichtung links/3500/X-10Y-10.jpg,photo,Fahrtrichtung links,Fahrtrichtung links,true,0.9998,"0.9998,0.0002,0.0000,0.0000,0.0000,0.0000"
    ```
-5. Print on stdout and write to `output/evaluation.txt`:
 
-   ```
-   config: activation=sigmoid hidden=[256,128] image=30x30x3/approx_bilinear/zeroToOne  ✓ matches output/model
-   classified 14568 images in 21.4s
-   SUCCESS RATE: 95.26% (13877/14568)
-   by domain:  synthetic  97.82% (13570/13872)   photo  44.11% (307/696)
-   by class:   Stop 99.1% | Vorfahrt gewähren 88.4% | ...
-   confusion matrix (rows = expected, cols = predicted) …
-   worst 10 confusions: (Vorfahrt von rechts → Vorfahrt gewähren) 214×
-   mislabelled images: 691 (see classify.log, column correct=false)
-   skipped: 0 undecodable (see skipped-images.log)
-   ```
-6. Exit code 0 even if the success rate is low; `1` if the model or data is missing (or the config guard
-   fired without `--force`).
-
----
+   `output/skipped-images.log` is `image,expected,domain,stage,error` with a header, and
+   `output/evaluation.txt` holds the console block plus the version line on top, which is what makes the
+   file enough on its own when it is pasted into an issue. `--json output/evaluation.json` adds the same
+   numbers as data (`--out F` moves the text report). There is deliberately no "mislabelled images: N"
+   line: 1 169 images were classified wrongly and counting them is not the same as knowing which folder
+   lied — `classify.log` plus the confidence column is how that review actually gets done.
+6. **Exit codes.** 0 when something was scored, however low the number is; 1 when the guard fired without
+   `--force`, when there is no checkpoint, or when *nothing* could be decoded (a run that scored zero
+   images proved nothing); 2 for bad flags or an unreadable config (§3.6).
 
 ## 4. Image normalisation (identical in `--train` and `--classify`)
 
@@ -479,18 +525,45 @@ requires the guard:
    `image.width, height, channels, resample, normalize, pad_square` + the class list, as a sorted
    `key=value` list. (`training.*`, `split.*`, `checkpoint.*`, `paths.*` are deliberately **not** in it, so
    raising `epochs` after a training run does not block classification.)
-3. `--classify` recomputes that fingerprint from the live config and compares it with the stored one. It
-   prints `config: activation=Relu hidden=[256,128] image=30x30x3/approx_bilinear/zeroToOne ✓ matches output/model`,
-   and on a mismatch it exits 1 naming the exact differing keys and the two remedies (retrain, or
-   `--config output/model/network.yaml`) — `--force` downgrades it to a warning.
-4. `--config output/model/network.yaml` is the documented way to classify with *exactly* the settings a
-   checkpoint was trained with, even if `config/network.yaml` has moved on since.
+3. `--classify` recomputes that fingerprint from the live config and compares it with the stored one —
+   **shipped**, before a single image is decoded:
 
-Acceptance test for this section (M6): train → flip `activation` in `config/network.yaml` → `--classify`
-must fail with a message that names `architecture.activation`, and
-`./mlp --classify --config output/model/network.yaml` must succeed and reproduce the success rate of the
-training run. Then retrain with `sigmoid` and classify normally: both functions must work end-to-end
-without touching Go code.
+   ```
+   config:  output/model/config.sha256 graph 15d9dcde
+   config:  config/network.yaml matches output/model (graph 15d9dcde)
+   ```
+
+   On a mismatch it prints both hashes, one `changed:` line per differing YAML key (the *trained* values
+   come from `output/model/network.yaml`, the copy `--train` left beside the weights, and the trained label
+   order from `output/model/classes.txt`), then exits **1** naming both remedies:
+
+   ```
+   config:  config/network.yaml graph 9c1d34ab MISMATCH
+   changed: architecture.activation: "relu" → "sigmoid"
+   warning: these weights were trained with a different network or preprocessing than config/network.yaml
+            now describes; the success rate below would be meaningless
+   mlp: run ./mlp --train again, or pass --force to classify anyway
+   ```
+
+   `--force` prints the same report, scores anyway, and says on stderr that it is ignoring the mismatch. A
+   missing `config.sha256` (a checkpoint from before the guard existed) warns and proceeds — refusing there
+   would make old models unusable for a reason the user cannot fix.
+4. `--config output/model/network.yaml` is the documented way to classify with *exactly* the settings a
+   checkpoint was trained with, even if `config/network.yaml` has moved on since. It works because the model
+   directory is self-describing: same YAML, same classes.txt, so the guard matches itself.
+
+Measured on the real model: flipping `activation: relu → sigmoid` in a copy of the config makes
+`--classify` stop after **5 ms** (the guard runs before any decoding, so catching this costs nothing and
+saves a 26 s run that would have printed something near chance) with exit 1 and
+`changed: architecture.activation: "relu" → "sigmoid"`; `./mlp --classify --config output/model/network.yaml`
+scores the same **91.98%** as the live config, which is what makes the model directory portable.
+
+Shipped and tested (`TestClassifyConfigGuard`): training-only keys (`epochs`, `learning_rate`) do **not**
+trip the guard; `activation: relu → sigmoid` does, and the message names `architecture.activation`;
+`--force` scores; `--config output/model/network.yaml` scores; reordering `classes.txt` trips it (the
+output neurons keep their numbers but mean something else). What is left for M6 is the real-data version:
+retrain with `sigmoid`, classify normally, and show both activation functions work end-to-end without
+touching Go code.
 
 ### 5.4 Learning-rate schedule — every number stays in the YAML
 
@@ -742,13 +815,15 @@ custom logic.
 | **decode-everything pass over all 36 414 images (`--split-data` step 2), 12 workers** | **42.5 s** (857 images/s), **0 failures** |
 | same pass, **8 workers** (`inference.workers` default) | **48.7 s** (747 images/s) |
 | same pass, 4 workers | 76.4 s (476 images/s) — the knee is around 8 workers, so going higher is pointless |
-| full classify (14 568 images = 13 839 crops + 729 photos, 8 workers) | ≈ **20 s** (47 s × 14 568/36 414 for decode, + ~0.6 s of inference) |
-| **`./mlp --split-data` end to end, shipped code, real dataset** (measured 2026-12-09) | **48.7 s** = 47.1 s decode-everything (765 images/s, 8 workers, 0 failures) + **1.0 s** to copy 36 414 files with the page cache warm (~143 s cold) → inside the 3 min budget |
+| full classify, prototype estimate (14 568 images = 13 839 crops + 729 photos, 8 workers) | ≈ 20 s (47 s × 14 568/36 414 for decode, + ~0.6 s of inference) — **confirmed by the shipped run below** |
+| **`./mlp --split-data` end to end, shipped code, real dataset** (measured 2026-12-08) | **48.7 s** = 47.1 s decode-everything (765 images/s, 8 workers, 0 failures) + **1.0 s** to copy 36 414 files with the page cache warm (~143 s cold) → inside the 3 min budget |
 | `--split-data` with an existing output tree and no `--force` | 0.07 s — the guard runs before any decoding |
-| **`./mlp --train` end to end, shipped code, real dataset** (default `[256,128]`, 60 epochs, measured 2026-12-09) | **4 m 48 s total** = **30.0 s** decoding 21 846 images + **257.8 s** of epochs = **4.30 s/epoch** (342 steps, ≈12.6 ms/step including the per-epoch eval pass) → **inside the 6 min target** |
+| **`./mlp --train` end to end, shipped code, real dataset** (default `[256,128]`, 60 epochs, measured 2026-12-08) | **4 m 48 s total** = **30.0 s** decoding 21 846 images + **257.8 s** of epochs = **4.30 s/epoch** (342 steps, ≈12.6 ms/step including the per-epoch eval pass) → **inside the 6 min target** |
 | one epoch, measured from `train.log` (shipped code, partial batch kept) | 342 steps, 4.30 s → 7 092 images/s trained + 5 080 images/s evaluated |
 | checkpoint pair, `[256,128]` + Adam | **4 780 863 B** `.bin` (weights 2.90 MB + two Adam moments 5.80 MB + scalars, less the fp32 rounding) + **5 532 B** `.json`; `keep: 3` + `best/` = **19 MB** for the whole `output/model/` |
 | `--train --resume` on the tiny fixture | epochs continue (13/15 …), `train.log` appended to 15 lines, `TestTrainResumeKeepsTheLogHonest` |
+| **`./mlp --classify` end to end, shipped code, real dataset** (14 568 held-out images, 8 workers, measured 2026-12-08) | **26.1 s** (26.8 s on the first run, page cache warm both times) = **23.2 s** decoding (13 839 crops + 729 photos, 0 skipped) + **2.8 s** inference over 114 batches of 128 → **inside the 60 s target**, and it prints **91.98% (13 399/14 568)** |
+| `--classify --limit 400` (smoke test, same weights) | 0.9 s — 394 images, 91.88%, i.e. the sample is representative of the full run |
 
 Budget / acceptance targets (all derived from the measurements above, 24-core machine):
 
@@ -762,8 +837,9 @@ Budget / acceptance targets (all derived from the measurements above, 24-core ma
   "keep the best-so-far checkpoint" (§3.3 step 4) is not cosmetic — `--classify` scores `best/`, and the
   last save is only what `--resume` continues from. A `lr_schedule: cosine` run is the obvious fix if the
   tail is wanted instead (M7 ablation).
-* `--classify` ≤ **60 s**, expected ≈ **20 s**, dominated by JPEG decode of the 696 photos; with
-  `workers: 8` that is 4× faster than 4 workers.
+* `--classify` ≤ **60 s** — **met: 26.1 s measured** (23.2 s decode + 2.8 s inference), still dominated by
+  JPEG decode of the 729 photographs, which is 90% of the `user` time (2 m 35 s across 8 workers). The
+  matrix multiply itself is noise: 14 568 images × 2 700 × 256 ≈ 20 GFLOP in 2.8 s ≈ 7 GFLOP/s.
 * Optional `cache:` step (v1.1): `--split-data` additionally writes `output/.cache/<split>.bin`
   (`tensors.Save`/`tensors.Load`) with the normalised tensors, so `--train`/`--classify` skip decoding
   entirely (→ train start < 5 s, classify < 3 s — the 20 s classify figure is *already* good enough for v1).
@@ -793,8 +869,10 @@ modelx/model.go             Model.Fn: the graph built from the config (§5, §6)
                             checkpoint contract and must not change
 modelx/data.go              Load(): split tree → [][]float32 + [][]int64 + per-row class/domain provenance
 modelx/train.go             Store + Trainer + Loop + checkpoints, per-epoch logging, best tracking (§3.3)
-modelx/infer.go             (M5) config guard → fresh store + checkpoint load → Exec, ClassifyBatch
-report/log.go               (M5) classify.log, evaluation.txt, skipped-images.log, confusion matrix
+modelx/infer.go             Classify(): best-checkpoint load → Exec from Model.Fn → per-image rows,
+                            tallies, confusion matrix, skip collection, softmax (§3.4)
+report/report.go            Summary() (the console block, verbatim in evaluation.txt) + Files() writing
+                            classify.log / skipped-images.log / evaluation.txt + JSON for --json
 *_test.go                   unit tests per package + CLI end-to-end tests driving run() (see §10)
 ```
 
@@ -807,16 +885,20 @@ gopkg.in/yaml.v3    v3.0.1              // already a transitive GoMLX dependency
 ```
 
 `CGO_ENABLED=0` builds and runs (verified, 22.8 MB static binary, `GOMLX_BACKEND` unset → "Go Backend").
-`go.mod` stays `module mlp-gomlx`; the `go get` lines land in M1.
+`go.mod` stays `module mlp-gomlx` with exactly those three direct requires — `go vet ./...` and
+`go test -race ./...` are the check that nothing crept in.
 
 ---
 
 ## 10. Milestones & acceptance criteria
 
-**Status (2026-12-09): M0 ✅, M1 ✅, M2 ✅, M3 ✅, M4 ✅.** `go vet ./...` clean, `gofmt -l` empty, and
-`go test -race -count=1 ./...` green over `mlp-gomlx`, `config`, `imagex`, `modelx`, `split`. Evidence in
-§10.1. `--classify` (M5) still prints its "not implemented yet — milestone M5" line and exits 2; parts of
-M6 (cosine smoke runs, `--resume`, error-path coverage) already ride along with M4's tests.
+**Status (2026-12-08): M0 ✅, M1 ✅, M2 ✅, M3 ✅, M4 ✅, M5 ✅.** All three commands do what they claim:
+`--split-data` in 48.7 s, `--train` in 4 m 48 s, `--classify` in 26.1 s, and the headline held-out number
+is **91.98% (13 399/14 568)**. `go vet ./...` clean, `gofmt -l` empty, and
+`go test -race -count=1 ./...` green over `mlp-gomlx`, `config`, `imagex`, `modelx`, `report`, `split`.
+Evidence in §10.1. What is left is M6 (robustness sweep, README ablation table) and the M7 stretch list;
+parts of M6 (cosine smoke runs, `--resume`, error paths, the config guard end to end, the corrupt-image
+path) already ride along with the M4/M5 tests.
 
 | # | Deliverable | Acceptance check |
 | --- | --- | --- |
@@ -825,11 +907,11 @@ M6 (cosine smoke runs, `--resume`, error-path coverage) already ride along with 
 | **M2** ✅ | `imagex` + unit tests (BMP 80×60 → 2700 floats in [0,1]; JPEG → same; gray/black/white known values) | `go test ./imagex` deterministic; measured ≥ 4 000 images/s |
 | **M3** ✅ | `./mlp --split-data` | decode-everything pass reports `36414/36414 ok · 0 undecodable` in `output/decode-report.txt` with an empty `output/undecodable.csv`; 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses, wall time ≤ 3 min |
 | **M4** ✅ | `./mlp --train` | trains 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `checkpoint-latest.txt` + `network.yaml` + `config.sha256` + `classes.txt` present, first stdout line names activation/layers/image settings **and the resolved lr policy (`lr=… schedule=…`)**, wall time ≤ 6 min |
-| **M5** | `./mlp --classify` | `classify.log` has exactly 14 568 rows; stdout prints the `config: … ✓ matches output/model` line, then `SUCCESS RATE: xx.xx%` + per-domain/per-class breakdown + confusion matrix + `skipped: 0 undecodable`; `evaluation.txt` and (empty) `skipped-images.log` written; wall time ≤ 60 s; reruns are deterministic (same file, same rate) |
+| **M5** ✅ | `./mlp --classify` | `classify.log` has exactly 14 568 rows + header; stdout prints `config: config/network.yaml matches output/model (graph …)`, then `success rate: 13 399/14 568 = 91.98%` + per-class + per-domain breakdown + confusion matrix + worst-10 confusions + `skipped images: 0`; `evaluation.txt` and (header-only) `skipped-images.log` written; wall time ≤ 60 s; **measured 26.1 s**, and re-running on the same weights gives the same rate |
 | **M6** | Robustness & polish + the config guard | `--help`, missing-model error message, **a deliberately truncated JPEG is skipped, warned about, listed in `skipped-images.log`, and excluded from the success rate without aborting**, `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty; **train → edit `activation: relu → sigmoid` in the YAML → `--classify` must exit 1 naming `architecture.activation`, and `--classify --config output/model/network.yaml` must succeed with the original success rate; then retrain with `sigmoid` and classify normally — both functions must be trainable end-to-end without touching Go code; one 3-epoch smoke run with `lr_schedule: cosine` and one with `cosine_warmup` must train without error and report the schedule on stdout** |
 | **M7** (stretch) | `--export-json`/`--import-json`, tensor cache, `domain-holdout` split, `layer_norm`/`dropout` ablations | JSON round-trip: `--import-json` + `--classify` reproduces the same success rate bit-for-bit |
 
-### 10.1 Evidence for the finished milestones (measured 2026-12-09)
+### 10.1 Evidence for the finished milestones (measured 2026-12-08)
 
 | Milestone | What was run | Result |
 | --- | --- | --- |
@@ -841,6 +923,12 @@ M6 (cosine smoke runs, `--resume`, error-path coverage) already ride along with 
 | M4 (`--train`) | `./mlp --train` over the real 21 846-image training tree, default `[256,128]`, 60 epochs | exit 0 in **4 m 48 s** (≤ 6 min): 30.0 s decode + 60 × 4.30 s; `output/train.log` holds exactly 60 JSON lines, epoch 1 `loss 1.4124 / eval_acc 0.4109` → epoch 52 **`eval_acc 0.9203`** (≥ 0.9 on the training set) → epoch 60 `eval_acc 0.6888`; first stdout line names activation, layers, image settings, param count and the resolved lr policy (`lr=0.001 schedule=constant peak 0.001`) |
 | M4 artifacts | `ls output/model`, `cat checkpoint-latest.txt`, `config.sha256`, `preprocess.txt` | 3 checkpoint pairs (`keep: 3`, 4.78 MB `.bin` + 5.5 KB `.json` each) + `best/` (one pair), 19 MB total; `checkpoint-latest.txt` names `best 17784 0.920306 best` **and** `final 20520 0.688822 model`, so `--classify` can tell which is which; `network.yaml` copied verbatim, `config.sha256` = `full d293d0e3…` + `graph 15d9dcde…`, `classes.txt`, `preprocess.txt` (the §4 rules as text) |
 | M4 tests | `TestTrainEndToEnd`, `TestTrainResumeKeepsTheLogHonest`, `TestTrainCosineSchedule`, `go test ./modelx` | tiny three-class fixture through the real CLI: split → train, loss strictly falls, one log line per epoch, every artifact present, the checkpoint sidecar JSON names `/model/hidden_0/dense/weights` … `/model/output/dense/weights` + `/global_step`; `--resume` from 12 to 15 epochs continues the numbering, appends the log and keeps non-zero metrics; `cosine` and `cosine_warmup` both train 12 epochs and report the derived period (`period 36 steps` for 2 cycles × 6 steps × 12 epochs) |
+| M5 (`--classify`) | `./mlp --classify` and `--classify --limit 400` over the real 14 568-image held-out tree | exit 0 in **26.1 s** (≤ 60 s): 23.2 s decode + 2.8 s inference, **0 skipped**, `success rate: 13 399/14 568 = 91.98%`. Per class 82.9% (Fahrtrichtung links) … 98.4% (Vorfahrt gewähren); per domain synthetic **92.1%** (12 739/13 839) and real photos **90.5%** (660/729) — the photographs are *not* the weak spot here, the mirrored left/right arrows are (400 + 266 confusions). `--limit 400` gives 91.88% in 0.9 s, so the smoke test is representative |
+| M5 artifacts | `output/classify.log` (14 569 lines), `output/evaluation.txt`, `output/skipped-images.log` (header only), `output/evaluation.json` | CSV rows carry `image,domain,expected,predicted,correct,confidence,probs`, e.g. `…X-20Y-80.bmp,synthetic,Fahrtrichtung links,Fahrtrichtung rechts,false,0.5164,"0.4836,0.5164,…"`; `evaluation.txt` is the console block plus the version line, so the file alone identifies the build that produced it |
+| M5 guard (fixture) | `TestClassifyConfigGuard`: train → change `epochs`/`learning_rate` → classify; then change `activation: relu → sigmoid` → classify; then `--force`; then reorder `classes.txt` | training-only keys: exit 0 and `matches`; activation change: **exit 1**, prints `MISMATCH`, `changed: architecture.activation`, and both remedies; `--force`: exit 0, prints the mismatch it ignored; reordered labels: exit 1 naming `classes` — the guard is a fingerprint over architecture + image + label order, not a hash of the whole file (§5.3) |
+| M5 guard, real data | `./mlp --classify --config /tmp/sigmoid.yaml` (the shipped config with `activation: relu → sigmoid`) and `./mlp --classify --config output/model/network.yaml` | mismatch: exit **1** after **5 ms** — before any image is decoded — naming `architecture.activation: "relu" → "sigmoid"` and both remedies; stored config: exit **0** and **13 399/14 568 = 91.98%**, identical to the live-config run, so `output/model/` really is self-describing (§5.3) |
+| M5 error paths (fixture) | `TestClassifySkipsUndecodable`, `TestClassifyNeedsATrainedModel` | a truncated PNG is listed in `skipped-images.log` with its class and `decode` stage, counted on the console, and **missing from the denominator** (the run still exits 0); with no checkpoint at all the run stops and says to run `./mlp --train` |
+
 Deviations from the letter of §3.2, all deliberate and documented there: the split ranks by a per-sample
 hash (step 4); the clobber guard runs before the decode pass and `--force` empties the two trees (step 7);
 `--split-data` accepts `--domain-marker NAME` (default `3500`) so the synthetic/photo split of the report
@@ -848,7 +936,8 @@ stays right if the dataset is ever re-laid-out.
 
 Test strategy: unit tests for `config`, `imagex`, `split` and the pure parts of `modelx` (fast, no GoMLX
 except where noted); the CLI tests in the root package drive `run()` directly on a three-class fixture of
-21 generated PNGs, so `--split-data` and `--train` are covered end to end without touching `assets/`. The
+36 generated PNGs, so `--split-data`, `--train` **and `--classify`** are covered end to end — including the
+config guard and the corrupt-image path — without touching `assets/`. The
 fixture's 6-step epoch runs in well under a second, which is what makes §6's gotchas (metrics that read 0,
 a resumed epoch that logs nothing, a checkpoint directory that silently seeds a fresh run) regression-proof
 rather than something that only shows up in the 5-minute real run.
@@ -865,7 +954,7 @@ rather than something that only shows up in the 5-minute real run.
 | MLP on 2 700 raw pixels may under-fit the subtle class 3 vs 4 difference | confusion matrix + worst-pairs report makes it visible; the YAML makes `hidden_layers: [512,256,128]` a one-line experiment; `layer_norm`/`dropout` already in the config surface |
 | **`activation` (or `normalize`/`resample`) edited after training → `--classify` scores the wrong graph, silently**: the shapes match, so GoMLX loads the weights happily and the accuracy just collapses | §5.3: `--classify` recomputes `GraphFingerprint` from the live config and compares it with `output/model/config.sha256`; on a difference it exits 1 naming the keys and offering `--config output/model/network.yaml` (the copy written by `--train`); `none`/`swiglu` also warn (linear collapse / 2× width) |
 | Config drift between `--train` and `--classify` (e.g. 30×30 vs 32×32, reordered `classes.txt`) | same guard: stored `network.yaml` + `config.sha256` + `preprocess.txt` + `classes.txt`; mismatch ⇒ hard error unless `--force` |
-| GoMLX API churn (v0.28.x moves fast: `retrain` → `ml/train`, `simplego` → `gobackend`) | pin `v0.28.48` in `go.mod`/`go.sum` (verified 2026-12-09: `go mod tidy` moves v0.28.47 → v0.28.48 and `diff -r` of `ml/train`, `ml/train/optimizer/cosineschedule`, `ml/layers`, `ml/layers/activation`, `ml/model` between the two module trees is **empty**, so the §6 recipe applies unchanged); the five verified call signatures live in §6 so an upgrade is a diff, not an archaeology dig |
+| GoMLX API churn (v0.28.x moves fast: `retrain` → `ml/train`, `simplego` → `gobackend`) | pin `v0.28.48` in `go.mod`/`go.sum` (verified 2026-12-08: `go mod tidy` moves v0.28.47 → v0.28.48 and `diff -r` of `ml/train`, `ml/train/optimizer/cosineschedule`, `ml/layers`, `ml/layers/activation`, `ml/model` between the two module trees is **empty**, so the §6 recipe applies unchanged); the five verified call signatures live in §6 so an upgrade is a diff, not an archaeology dig |
 | Checkpoint contains optimizer + metric variables with UUID names | verified harmless on load; `--export-json` filters to `/model/**` only |
 | Unicode class names (`straße`, `ähren`) | names are NFC on disk; comparisons are byte-wise; tests include `Vorfahrtsstraße`; CSV is UTF-8 |
 | 236 MB resident training tensor + 22.8 MB binary | fits easily; still log peak RSS at the end of `--train` |
@@ -918,6 +1007,17 @@ rather than something that only shows up in the 5-minute real run.
     held-out number stays `--classify`'s job, which keeps the one number the README quotes unambiguous.
 17. **The incomplete batch is kept** during training (`BatchSize(n, false)`): every image trains each epoch,
     and steps-per-epoch is the ceil the resume arithmetic assumes (§6, 11).
+18. **One summary renderer for two audiences.** `report.Summary` produces the evaluation block once; the
+    console and `output/evaluation.txt` print the same bytes (the file adds the version line on top). A
+    report that reads differently on screen and on disk cannot be reviewed by the person who pasted it.
+19. **`--limit N` strides through the tree instead of cutting it.** The rows come out sorted by (class,
+    path), so "the first N" would be `Fahrtrichtung links` for N ≤ 2 428 and the smoke test would print a
+    rate for one class. Striding (row `i·len/N`) covers every class, and the report says `--limit N: only
+    part of the tree was scored` so it is never mistaken for the headline (§3.4).
+20. **Softmax stays out of the graph.** `Model.Fn` returns logits — that is what the trainer's
+    `SparseCategoricalCrossEntropyLogits` wants — and `--classify` softmaxes the batch afterwards for the
+    `confidence`/`probs` columns. Training and inference therefore run the *same* graph, which is the whole
+    point of §5.3.
 
 ---
 
@@ -933,6 +1033,11 @@ rather than something that only shows up in the 5-minute real run.
 4. ✅ Implemented `modelx` (M4); the smoke runs are now `go test` cases (`TestTrainEndToEnd`,
    `TestTrainCosineSchedule`) instead of hand-edited configs, and the real 60-epoch run took 4 m 48 s (§10.1).
    Still owed: the `activation: sigmoid` + `lr_schedule: cosine` *real* run (M7 ablation).
-5. **Next:** implement `classify` (M5) → the §3.4 output format becomes verifiable, and the §5.3 guard test (M6) with it.
-6. Then the rest of M6, then the ablations that answer the interesting question: `relu` vs. `sigmoid` and
-   `constant` vs. `cosine` lr on the real 14 568-image test set, recording the outcome in `README.md`.
+5. ✅ Implemented `modelx.Classify` + `report` (M5) → §3.4 is now a measured artifact instead of a format
+   sketch, and the §5.3 guard is tested end to end on the fixture (mismatch, `--force`, the stored-config
+   remedy, reordered labels).
+6. **Next, M6:** the truncated-JPEG case on *real* data, the real-data version of the guard test
+   (`--config output/model/network.yaml` after an activation flip), and the README timings/ablation table.
+7. Then the ablations that answer the interesting question, now that held-out accuracy is measurable in
+   26 s per run: `relu` vs. `sigmoid` (and `lr_schedule: constant` vs. `cosine`) on the real 14 568-image
+   test set, recorded in `README.md`. Baseline to beat: **91.98%** (§10.1).

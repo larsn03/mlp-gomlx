@@ -17,13 +17,18 @@ go build -o mlp .        # CGO_ENABLED=0 works; the pure-Go GoMLX backend is the
 
 ./mlp --split-data       # 60% -> output/training-data, 40% -> output/to-be-classified-data
 ./mlp --train            # trains on output/training-data, writes output/model
-./mlp --classify         # classifies output/to-be-classified-data, prints the success rate
+./mlp --classify         # classifies output/to-be-classified-data, prints the held-out success rate
+
+./mlp --classify --limit 400                     # smoke test: 400 images strided over all six classes
+./mlp --classify --json output/evaluation.json   # the same numbers as data, for ablation tables
 ```
 
 Results are logged in `output/`:
 
-* `output/classify.log` &mdash; one line per image: what it *should* have been and what it *was* classified as
-* `output/evaluation.txt` &mdash; success rate, per-class and per-domain accuracy, confusion matrix
+* `output/classify.log` &mdash; one CSV line per image: what it *should* have been, what it *was* classified
+  as, and the six softmax scores (`grep ',false,'` is the mistake list)
+* `output/evaluation.txt` &mdash; success rate, per-class and per-domain accuracy, confusion matrix (the same
+  block the console printed, with the version line on top); `output/evaluation.json` with `--json`
 * `output/train.log` &mdash; per-epoch loss/accuracy history
 * `output/decode-report.txt` + `output/undecodable.csv` &mdash; `--split-data` decodes every one of the
   36 414 images first to prove the tree is readable (today: 0 undecodable)
@@ -91,16 +96,57 @@ so `lr_schedule: cosine` combined with a non-zero `lr_warmup_steps` warns and be
 
 ### Timing (measured on this machine)
 
-`--split-data` takes 49 s with 8 workers, `--train` takes **4 m 48 s** for the default `[256, 128]` over 60
-epochs (30 s decoding + 4.30 s/epoch), and classifying the 14 568 held-out images is expected to take about
-20 s, most of it JPEG decoding of the 696 photos. Numbers and budgets are in SPEC.md &sect;8.
+All three commands are measured on this machine (24 cores, pure-Go backend, no GPU):
+
+| Command | Time | What dominates |
+| --- | --- | --- |
+| `--split-data` | **49 s** | 47 s decoding all 36 414 images; the copy itself is 1 s |
+| `--train` (default `[256, 128]`, 60 epochs) | **4 m 48 s** | 30 s decoding + 60 × 4.30 s of epochs, eval included |
+| `--classify` (14 568 held-out images) | **26.1 s** | 23.2 s decoding &mdash; 729 of the images are 3750×3750 JPEGs; inference is 2.8 s |
+
+Budgets and every other measurement are in SPEC.md &sect;8. A `--split-data` re-run without `--force` costs
+5 ms&ndash;70 ms because the guards all run before anything is decoded &mdash; which is also where the config
+guard of `--classify` lives.
 
 ## Status
 
-Milestones M0&ndash;M4 of `SPEC.md` &sect;10 are done and measured on the real data. `--classify` (M5) is the
-next commit, and until it exists the command prints `not implemented yet — milestone M5` and exits 2 instead
-of inventing a number. `go test -race -count=1 ./...` is green over `mlp-gomlx`, `config`, `imagex`,
-`modelx` and `split`.
+Milestones M0&ndash;M5 of `SPEC.md` &sect;10 are done: split, train and classify all run on the real data and
+all three timings are measured. `go test -race -count=1 ./...` is green over `mlp-gomlx`, `config`, `imagex`,
+`modelx`, `report` and `split`. What is left is M6 (robustness sweep, ablation table) and the stretch list.
+
+Classifying the held-out 40% &mdash; the number the whole project is about:
+
+```console
+$ ./mlp --classify
+model:   output/model/best · checkpoint-n0000009-20261208-194644-step-00017784.json
+config:  config/network.yaml matches output/model (graph 15d9dcde)
+
+success rate: 13 399/14 568 = 91.98%
+
+per class:
+  Fahrtrichtung links       2 013/2 428    82.9%
+  Fahrtrichtung rechts      2 148/2 428    88.5%
+  Stop                      2 209/2 428    91.0%
+  Vorfahrt gewähren         2 388/2 428    98.4%
+  Vorfahrt von rechts       2 274/2 428    93.7%
+  Vorfahrtsstraße           2 367/2 428    97.5%
+
+per domain:
+  synthetic (bmp crops)    12 739/13 839    92.1%
+  real photos                 660/729    90.5%
+
+skipped images: 0
+timing:  decode 23.2s · inference 2.8s · total 26.1s
+```
+
+The confusion matrix underneath that block says where the 1 169 misses are, and it is one interesting
+failure and nothing else: **666 of them are `Fahrtrichtung links` ↔ `Fahrtrichtung rechts`** (400 + 266),
+i.e. mirrored arrows &mdash; and the confidence on those rows is near 0.52, so the network is not wrong with
+conviction, it is guessing. The second cluster is the octagon family: 319 mistakes are `Stop` →
+`Vorfahrt gewähren` (175) and `Vorfahrt von rechts` → `Vorfahrt gewähren` (144), and 400 images in total land
+on class 3. The photographs are *not* the weak spot (90.5% vs. 92.1%
+on the synthetic crops), which is the honest reason the headline number is printed next to the per-domain
+breakdown instead of on its own.
 
 Training the real 21 846-image split:
 
