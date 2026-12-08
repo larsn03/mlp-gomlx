@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"mlp-gomlx/config"
+	"mlp-gomlx/modelx"
 	"mlp-gomlx/split"
 )
 
@@ -119,8 +120,8 @@ func cmdSplitData(args []string) int {
 	configPath := fs.String("config", config.DefaultPath, "config file")
 	force := fs.Bool("force", false, "rebuild the output tree even if it already holds files")
 	dryRun := fs.Bool("dry-run", false, "discover, decode and plan, but write nothing")
-	marker := fs.String("domain-marker", split.DefaultMarker,
-		"folder name whose images are real photographs rather than rendered crops")
+	marker := fs.String("domain-marker", "",
+		"folder name whose images are real photographs rather than rendered crops (default: split.domain_marker)")
 	if !parseFlags(fs, args) {
 		return exitBadUsage
 	}
@@ -133,6 +134,10 @@ func cmdSplitData(args []string) int {
 		fmt.Fprintf(os.Stderr, "mlp: %v\n", err)
 		return exitBadUsage
 	}
+	domainMarker := *marker
+	if domainMarker == "" {
+		domainMarker = cfg.Split.DomainMarker
+	}
 	fmt.Println(versionLine())
 	fmt.Println("config:", cfg.String())
 
@@ -142,7 +147,7 @@ func cmdSplitData(args []string) int {
 	printer := newProgressPrinter()
 	rep, err := split.Run(ctx, split.Options{
 		Config:     cfg,
-		Marker:     *marker,
+		Marker:     domainMarker,
 		Force:      *force,
 		DryRun:     *dryRun,
 		Copy:       true,
@@ -180,13 +185,13 @@ func cmdSplitData(args []string) int {
 	return exitOK
 }
 
-// --- --train / --classify (milestones M4 and M5) ------------------------------------------------------
+// --- --train -------------------------------------------------------------------------------------------
 
 func cmdTrain(args []string) int {
 	fs := newFlagSet("train")
 	configPath := fs.String("config", config.DefaultPath, "config file")
 	modelDir := fs.String("model-dir", "", "model directory (default paths.model)")
-	resume := fs.Bool("resume", false, "continue from the latest checkpoint")
+	resume := fs.Bool("resume", false, "continue from the latest checkpoint in the model dir")
 	if !parseFlags(fs, args) {
 		return exitBadUsage
 	}
@@ -195,13 +200,124 @@ func cmdTrain(args []string) int {
 		fmt.Fprintf(os.Stderr, "mlp: %v\n", err)
 		return exitBadUsage
 	}
-	_ = modelDir
-	_ = resume
+	classes, err := loadClasses(cfg)
+	if err != nil {
+		return fail(err)
+	}
+	backend, err := modelx.Backend()
+	if err != nil {
+		return fail(err)
+	}
+
 	fmt.Println(versionLine())
-	fmt.Println("config:", cfg.String())
-	fmt.Fprintln(os.Stderr, "mlp --train: not implemented yet — milestone M4 of SPEC.md §11")
-	return exitBadUsage
+	fmt.Printf("config: %s params=%d classes=%d backend=%q\n",
+		cfg.String(), cfg.ParameterCount(), len(classes), backend.Name())
+	fmt.Printf("labels: %s\n", strings.Join(classes, " | "))
+	for _, note := range append(cfg.ActivationNotes(), cfg.LRScheduleNotes()...) {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", note)
+	}
+
+	ctx, stop := signalContext()
+	defer stop()
+
+	printer := newProgressPrinter()
+	res, err := modelx.Train(ctx, modelx.TrainOptions{
+		Cfg:      cfg,
+		Classes:  classes,
+		ModelDir: *modelDir,
+		Resume:   *resume,
+		Backend:  backend,
+		OnProgress: func(done, total int) {
+			printer.handle("decode", done, total)
+		},
+		OnEpoch: func(r modelx.EpochReport) {
+			mark := ""
+			if r.Best {
+				mark = " · best"
+			}
+			fmt.Printf("epoch %3d/%d · %d steps · loss %.4f · train %.4f · eval %.4f · %.1fs%s\n",
+				r.Epoch, cfg.Training.Epochs, r.Steps, r.Loss, r.TrainAcc, r.EvalAcc, r.Secs, mark)
+		},
+	})
+	printer.finish()
+	if err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "mlp: interrupted after %d of %d epochs\n", len(res.Reports), cfg.Training.Epochs)
+			return exitFailed
+		}
+		return fail(err)
+	}
+
+	fmt.Print("\n")
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	fmt.Printf("trained: %d epochs · %d steps/epoch · %s images · %d params\n",
+		res.Epochs, res.Steps, thousands(res.Samples), res.Params)
+	fmt.Printf("best:    epoch %d · eval_acc %.4f · step %d · %s\n",
+		res.Best.Epoch, res.Best.EvalAcc, res.BestStep, res.BestDir)
+	fmt.Printf("final:   epoch %d · eval_acc %.4f · %s\n", res.Final.Epoch, res.Final.EvalAcc, res.ModelDir)
+	fmt.Printf("lr:      %s peak %s", cfg.Training.LRSchedule, formatFloat(cfg.Training.LearningRate))
+	if res.Period > 0 {
+		fmt.Printf(" · period %d steps", res.Period)
+	}
+	fmt.Print("\n")
+	fmt.Printf("timing:  decode %.1fs · train %.1fs (%.2fs/epoch) · total %.1fs\n",
+		res.LoadSecs.Seconds(), res.TrainSecs.Seconds(),
+		res.TrainSecs.Seconds()/float64(max(res.Epochs, 1)), res.TotalSecs.Seconds())
+	if cfg.Training.ValidationFraction <= 0 {
+		// Honest labelling: with no validation carve-out, the eval numbers --train prints are measured on
+		// the images the network just trained on (§3.3).
+		fmt.Print("note:    train_acc/eval_acc are measured on the training images — training.validation_fraction\n")
+		fmt.Print("         is 0. The held-out number is ./mlp --classify on output/to-be-classified-data.\n")
+	}
+	fmt.Printf("wrote:\n  %s\n  %s\n  %s\n", res.ModelDir+"/", res.BestDir+"/", filepath.Join(cfg.OutputDir(), "train.log"))
+	fmt.Print("\nnext: ./mlp --classify\n")
+	return exitOK
 }
+
+// loadClasses returns the label order: output/classes.txt when --split-data has run, otherwise the folders
+// of the training tree — which it then records, so that every later command agrees on the order (§3.3).
+func loadClasses(cfg *config.Config) ([]string, error) {
+	path := filepath.Join(cfg.OutputDir(), "classes.txt")
+	if data, err := os.ReadFile(path); err == nil {
+		var out []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				out = append(out, line)
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	_, classes, _, _, err := split.Discover(split.Discovery{
+		Root:   cfg.TrainingDataDir(),
+		Marker: cfg.Split.DomainMarker,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(classes) == 0 {
+		return nil, fmt.Errorf("no classes under %s: run ./mlp --split-data first", cfg.TrainingDataDir())
+	}
+	if err := os.MkdirAll(cfg.OutputDir(), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(classes, "\n")+"\n"), 0o644); err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(os.Stderr, "warning: %s was missing, recreated from the folders of %s\n",
+		path, cfg.TrainingDataDir())
+	return classes, nil
+}
+
+// formatFloat shortens a config number for stdout without losing information in the log files.
+func formatFloat(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
+
+// --- --classify (milestone M5) ------------------------------------------------------------------------
 
 func cmdClassify(args []string) int {
 	fs := newFlagSet("classify")
@@ -224,7 +340,7 @@ func cmdClassify(args []string) int {
 	_ = force
 	fmt.Println(versionLine())
 	fmt.Println("config:", cfg.String())
-	fmt.Fprintln(os.Stderr, "mlp --classify: not implemented yet — milestone M5 of SPEC.md §11")
+	fmt.Fprintln(os.Stderr, "mlp --classify: not implemented yet — milestone M5 of SPEC.md §10")
 	return exitBadUsage
 }
 
@@ -293,7 +409,7 @@ func (p *progressPrinter) handle(stage string, done, total int) {
 	case p.tty:
 		fmt.Fprintf(os.Stderr, "\r%-58s", line)
 	case done == total || done%5000 == 0:
-		fmt.Fprintf(os.Stderr, "m %s\n", line)
+		fmt.Fprintf(os.Stderr, "%s\n", line)
 	}
 	p.last = line
 }

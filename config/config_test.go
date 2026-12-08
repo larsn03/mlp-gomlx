@@ -163,6 +163,9 @@ func TestParseErrorsNameTheKey(t *testing.T) {
 		{"schema_version: 1\ninference:\n  workers: 0\n", "inference.workers"},
 		{"schema_version: 1\nsplit:\n  train_fraction: 0.6667\n", "split.train_fraction"},
 		{"schema_version: 1\nsplit:\n  strategy: random\n", "split.strategy"},
+		{"schema_version: 1\nsplit:\n  domain_marker: \"3500/x\"\n", "split.domain_marker"},
+		{"schema_version: 1\nsplit:\n  domain_marker: \"\"\n", "split.domain_marker"},
+		{"schema_version: 1\ntraining:\n  lr_period_steps: -5\n", "training.lr_period_steps"},
 		{"schema_version: 1\ncheckpoint:\n  keep: 0\n", "checkpoint.keep"},
 		{"schema_version: 1\npaths:\n  model: \"\"\n", "paths.model"},
 		{"schema_version: 1\npaths:\n  training_data: same\n  to_be_classified_data: same\n", "paths.training_data"},
@@ -214,8 +217,8 @@ func TestLRScheduleNotes(t *testing.T) {
 	}
 }
 
-// TestGatedActivationWidths records §6 gotcha 9: swiglu halves the last dimension unless the builder
-// multiplies the widths out.
+// TestGatedActivationWidths records §6 gotcha 9: a gated activation halves what it hands on, so the
+// builder has to multiply the widths out — and the linear logits layer is the one layer that must not be.
 func TestGatedActivationWidths(t *testing.T) {
 	cfg := Default()
 	if hidden, out := cfg.LayerWidths(); !eqInts(hidden, []int{256, 128}) || out != 6 {
@@ -229,11 +232,19 @@ func TestGatedActivationWidths(t *testing.T) {
 	if cfg.HiddenDimMultiplier() != 2 {
 		t.Fatalf("swiglu HiddenDimMultiplier() = %d, want 2", cfg.HiddenDimMultiplier())
 	}
-	hidden, out := cfg.LayerWidths()
-	if !eqInts(hidden, []int{512, 256}) || out != 12 {
-		t.Errorf("swiglu LayerWidths() = %v, %d, want [512 256], 12", hidden, out)
+	// The dense layers are doubled, but each one hands only half its columns on, and the final layer is
+	// linear, so it stays at output_neurons — six logits, not twelve.
+	ls := cfg.Layers()
+	if !eqInts(ls.Dimensions(), []int{512, 256, 6}) {
+		t.Errorf("swiglu layer dimensions = %v, want [512 256 6]", ls.Dimensions())
 	}
-	want := 2700*512 + 512 + 512*256 + 256 + 256*12 + 12
+	if !eqInts(ls.EffectiveWidths(), []int{256, 128, 6}) {
+		t.Errorf("swiglu effective widths = %v, want [256 128 6]", ls.EffectiveWidths())
+	}
+	if got := ls.Outputs(); got != 6 {
+		t.Errorf("swiglu Outputs() = %d, want 6 — the logits layer carries no activation, so it is not gated", got)
+	}
+	want := 2700*512 + 512 + 256*256 + 256 + 128*6 + 6
 	if got := cfg.ParameterCount(); got != want {
 		t.Errorf("swiglu ParameterCount() = %d, want %d", got, want)
 	}

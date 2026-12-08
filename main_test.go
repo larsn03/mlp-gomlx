@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -77,15 +79,18 @@ func TestUsageAndVersion(t *testing.T) {
 	}
 }
 
-// TestMilestonesNotYetImplemented pins the honest state of the build: --train and --classify parse their
-// flags but say they are M4/M5 rather than printing a number they cannot compute.
+// TestMilestonesNotYetImplemented pins the honest state of the build: a command whose milestone is not
+// implemented parses its flags and says which milestone it is waiting for, rather than printing a number
+// it cannot compute. As each milestone lands its entry comes out of this list.
 func TestMilestonesNotYetImplemented(t *testing.T) {
-	for _, tc := range []struct{ cmd, milestone string }{{"train", "M4"}, {"classify", "M5"}} {
+	for _, tc := range []struct{ cmd, milestone string }{{"classify", "M5"}} {
 		code, _, stderr := captureStd(t, func() int {
 			return run([]string{"--" + tc.cmd, "--config", "config/network.yaml"})
 		})
-		if code != exitBadUsage || !strings.Contains(stderr, tc.milestone) {
-			t.Errorf("--%s = exit %d, stderr %q, want a %s reference", tc.cmd, code, stderr, tc.milestone)
+		if code != exitBadUsage || !strings.Contains(stderr, tc.milestone) ||
+			!strings.Contains(stderr, "SPEC.md §10") {
+			t.Errorf("--%s = exit %d, stderr %q, want a %s reference pointing at SPEC.md §10",
+				tc.cmd, code, stderr, tc.milestone)
 		}
 	}
 }
@@ -283,4 +288,324 @@ func readFile(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// --- --train (milestone M4) -----------------------------------------------------------------------------
+
+// trainCfgYAML is the three-class config for the --train test. Tiny images and 12 epochs keep the whole
+// run well under a second on the pure-Go backend.
+const trainCfgYAML = `schema_version: 1
+architecture:
+  hidden_layers: [8]
+  output_neurons: 3
+  activation: relu
+image:
+  width: 6
+  height: 6
+  channels: 3
+training:
+  epochs: 12
+  batch_size: 4
+  learning_rate: 0.05
+  seed: 7
+checkpoint:
+  every_epochs: 4
+paths:
+  images: assets/images
+  output: output
+  training_data: output/training-data
+  to_be_classified_data: output/to-be-classified-data
+  model: output/model
+`
+
+// writeTrainFixture lays out the three-class tree the --train tests use: ten synthetic images plus two
+// under the domain marker per class, mirroring the layout of the real dataset (§1).
+func writeTrainFixture(t *testing.T, root string) {
+	t.Helper()
+	for band, class := range []string{"alpha", "bravo", "charlie"} {
+		for i := 0; i < 10; i++ {
+			writePNGPattern(t, filepath.Join(root, class, fmt.Sprintf("%02d.png", i)), band, i%3)
+		}
+		for i := 0; i < 2; i++ {
+			writePNGPattern(t, filepath.Join(root, class, "3500", fmt.Sprintf("%02d.jpg", i)), band, i*2)
+		}
+	}
+}
+
+// writeCfg drops a config into the temp dir and returns its path.
+func writeCfg(t *testing.T, dir, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, "network.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// writePNGPattern writes a white image with a black vertical band whose position encodes the class, so a
+// 6x6 downscale still separates the classes and a tiny MLP has something to learn.
+func writePNGPattern(t *testing.T, p string, band, shift int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	img := image.NewNRGBA(image.Rect(0, 0, 24, 24))
+	for y := range img.Bounds().Dy() {
+		for x := range img.Bounds().Dx() {
+			img.Set(x, y, color.RGBA{255, 255, 255, 255})
+		}
+	}
+	left := band * 8
+	for y := range img.Bounds().Dy() {
+		for x := left + shift; x < left+8+shift; x++ {
+			img.Set(x, y, color.RGBA{0, 0, 0, 255})
+		}
+	}
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTrainEndToEnd drives the shipped --split-data and --train over a fixture tree and checks the M4
+// acceptance criteria of SPEC.md §11: train.log per epoch, checkpoints, and a self-explanatory model dir.
+func TestTrainEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	root := filepath.Join(dir, "assets", "images")
+	writeTrainFixture(t, root)
+	cfgPath := writeCfg(t, dir, trainCfgYAML)
+
+	if code, _, stderr := captureStd(t, func() int {
+		return run([]string{"--split-data", "--config", cfgPath})
+	}); code != exitOK {
+		t.Fatalf("--split-data = exit %d: %s", code, stderr)
+	}
+
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--train", "--config", cfgPath})
+	})
+	if code != exitOK {
+		t.Fatalf("--train = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+
+	// 1. The header names the resolved architecture and the parameter count (§3.3 step 4):
+	//    6x6x3 inputs → 108·8+8 weights plus 8·3+3 → 899.
+	for _, want := range []string{"activation=relu", "params=899", "backend=", "next: ./mlp --classify"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("--train stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	// 2. train.log holds exactly one JSON line per epoch with the documented keys (§3.3 step 3).
+	logPath := filepath.Join(dir, "output", "train.log")
+	lines := splitNonEmpty(readFile(t, logPath))
+	if len(lines) != 12 {
+		t.Fatalf("train.log has %d lines, want 12:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	var first, last map[string]any
+	for i, ln := range lines {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("train.log line %d is not JSON: %v\n%s", i+1, err, ln)
+		}
+		for _, key := range []string{"epoch", "steps", "loss", "train_acc", "eval_acc", "secs"} {
+			if _, ok := rec[key]; !ok {
+				t.Errorf("train.log line %d lacks %q: %s", i+1, key, ln)
+			}
+		}
+		if got := rec["epoch"]; got != float64(i+1) {
+			t.Errorf("train.log line %d: epoch = %v, want %d", i+1, got, i+1)
+		}
+		if got := rec["steps"]; got != float64(6) {
+			t.Errorf("train.log line %d: steps = %v, want 6 (21 training images / batch 4)", i+1, got)
+		}
+		if i == 0 {
+			first = rec
+		}
+		last = rec
+	}
+	// 3. Training has to actually descend, otherwise the metric plumbing is lying.
+	loss0, _ := first["loss"].(float64)
+	loss1, _ := last["loss"].(float64)
+	acc1, _ := last["eval_acc"].(float64)
+	if !(loss1 < loss0) {
+		t.Errorf("loss did not fall: first %v, last %v", loss0, loss1)
+	}
+	if acc1 < 0.5 {
+		t.Errorf("eval_acc after 12 epochs = %v, want the separable fixture learned (≥ 0.5)", acc1)
+	}
+	if strings.Contains(stdout, "NaN") {
+		t.Errorf("NaN in the epoch table:\n%s", stdout)
+	}
+
+	// 4. The model directory documents itself (§3.3 step 5, §5.3).
+	modelDir := filepath.Join(dir, "output", "model")
+	if got := readFile(t, filepath.Join(modelDir, "classes.txt")); got != "alpha\nbravo\ncharlie\n" {
+		t.Errorf("model/classes.txt = %q", got)
+	}
+	if got := readFile(t, filepath.Join(modelDir, "network.yaml")); got != trainCfgYAML {
+		t.Errorf("model/network.yaml is not the config verbatim:\n%s", got)
+	}
+	if got := readFile(t, filepath.Join(modelDir, "config.sha256")); !strings.Contains(got, "graph ") {
+		t.Errorf("model/config.sha256 lacks the graph fingerprint: %s", got)
+	}
+	pre := readFile(t, filepath.Join(modelDir, "preprocess.txt"))
+	for _, want := range []string{"input_features:   108", "activation:       relu", "params:           899"} {
+		if !strings.Contains(pre, want) {
+			t.Errorf("model/preprocess.txt lacks %q:\n%s", want, pre)
+		}
+	}
+	latest := readFile(t, filepath.Join(modelDir, "checkpoint-latest.txt"))
+	for _, want := range []string{"best ", "final ", "params 899", "epochs 12", "samples 21"} {
+		if !strings.Contains(latest, want) {
+			t.Errorf("model/checkpoint-latest.txt lacks %q:\n%s", want, latest)
+		}
+	}
+
+	// 5. Checkpoints on disk: history in the model dir, exactly one pair in best/, and the JSON names the
+	//    scope paths that make the config↔weights contract checkable (§5.3).
+	history := checkpointPairs(t, modelDir)
+	if len(history) < 3 {
+		t.Errorf("%s holds %d checkpoint pairs, want one per checkpoint.every_epochs (3+)", modelDir, len(history))
+	}
+	best := checkpointPairs(t, filepath.Join(modelDir, "best"))
+	if len(best) != 1 {
+		t.Errorf("best/ holds %d checkpoint pairs, want 1", len(best))
+	}
+	sidecar := readFile(t, best[0]+".json")
+	for _, want := range []string{"/model/hidden_0/dense/weights", "/model/output/dense/weights", "/global_step"} {
+		if !strings.Contains(sidecar, want) {
+			t.Errorf("checkpoint sidecar lacks %q — the scope names are part of the on-disk contract (§6 gotcha 1)", want)
+		}
+	}
+}
+
+// TestTrainResumeKeepsTheLogHonest guards the resume path. Epochs have to continue where the checkpoint
+// stopped, the log has to be appended rather than rewritten, and the metrics have to keep working: an
+// epoch that silently ran no steps used to look exactly like a trained one.
+func TestTrainResumeKeepsTheLogHonest(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeTrainFixture(t, filepath.Join(dir, "assets", "images"))
+	cfgPath := writeCfg(t, dir, trainCfgYAML)
+
+	if code, _, stderr := captureStd(t, func() int {
+		return run([]string{"--split-data", "--config", cfgPath})
+	}); code != exitOK {
+		t.Fatalf("--split-data = exit %d: %s", code, stderr)
+	}
+	if code, _, stderr := captureStd(t, func() int {
+		return run([]string{"--train", "--config", cfgPath})
+	}); code != exitOK {
+		t.Fatalf("--train = exit %d: %s", code, stderr)
+	}
+
+	// Extend the budget and resume.
+	body := strings.Replace(readFile(t, cfgPath), "epochs: 12", "epochs: 15", 1)
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := captureStd(t, func() int {
+		return run([]string{"--train", "--config", cfgPath, "--resume"})
+	})
+	if code != exitOK {
+		t.Fatalf("--train --resume = exit %d:\n%s\n%s", code, stdout, stderr)
+	}
+	for _, want := range []string{"epoch  13/15", "epoch  15/15"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("--resume stdout lacks %q, it must continue the epoch numbering:\n%s", want, stdout)
+		}
+	}
+
+	logPath := filepath.Join(dir, "output", "train.log")
+	lines := splitNonEmpty(readFile(t, logPath))
+	if len(lines) != 15 {
+		t.Fatalf("train.log has %d lines after 12 epochs + resume to 15, want 15", len(lines))
+	}
+	seen := map[float64]bool{}
+	for i, ln := range lines {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("train.log line %d: %v", i+1, err)
+		}
+		ep, _ := rec["epoch"].(float64)
+		if seen[ep] {
+			t.Errorf("train.log has epoch %v twice — --resume rewrote rather than continued the log", ep)
+		}
+		seen[ep] = true
+		loss, _ := rec["loss"].(float64)
+		acc, _ := rec["eval_acc"].(float64)
+		if loss <= 0 || acc <= 0 {
+			t.Errorf("train.log epoch %v: loss %v, eval_acc %v — a resumed epoch reported nothing, which "+
+				"usually means it ran zero steps", ep, loss, acc)
+		}
+	}
+}
+
+// TestTrainCosineSchedule is the M6 smoke test for the learning-rate schedules of §5.4: the period has to
+// be derived from the epoch budget, and the run has to survive warm-up and annealing.
+func TestTrainCosineSchedule(t *testing.T) {
+	for _, sched := range []string{"cosine", "cosine_warmup"} {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		writeTrainFixture(t, filepath.Join(dir, "assets", "images"))
+		body := strings.Replace(trainCfgYAML, "  learning_rate: 0.05",
+			"  learning_rate: 0.05\n  lr_schedule: "+sched+"\n  lr_min: 0.0005\n  lr_cycles: 2\n  lr_warmup_steps: 3", 1)
+		cfgPath := writeCfg(t, dir, body)
+
+		if code, _, stderr := captureStd(t, func() int {
+			return run([]string{"--split-data", "--config", cfgPath})
+		}); code != exitOK {
+			t.Fatalf("%s: --split-data = exit %d: %s", sched, code, stderr)
+		}
+		code, stdout, stderr := captureStd(t, func() int {
+			return run([]string{"--train", "--config", cfgPath})
+		})
+		if code != exitOK {
+			t.Fatalf("%s: --train = exit %d:\n%s\n%s", sched, code, stdout, stderr)
+		}
+		// 21 images / batch 4 = 6 steps × 12 epochs = 72, in two cycles → 36 steps per period.
+		if !strings.Contains(stdout, sched+" peak 0.05 · period 36 steps") {
+			t.Errorf("%s: stdout lacks the derived period:\n%s", sched, stdout)
+		}
+		if lines := splitNonEmpty(readFile(t, filepath.Join(dir, "output", "train.log"))); len(lines) != 12 {
+			t.Errorf("%s: train.log has %d lines, want 12", sched, len(lines))
+		}
+	}
+}
+
+// splitNonEmpty drops blank lines, which the CLI's reports are full of.
+func splitNonEmpty(s string) []string {
+	var out []string
+	for _, ln := range strings.Split(s, "\n") {
+		if strings.TrimSpace(ln) != "" {
+			out = append(out, ln)
+		}
+	}
+	return out
+}
+
+// checkpointPairs returns the checkpoint base names in dir that have both the tensor file and its JSON
+// sidecar, i.e. a checkpoint that can actually be loaded.
+func checkpointPairs(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "checkpoint-*.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range matches {
+		base := strings.TrimSuffix(m, ".bin")
+		if _, err := os.Stat(base + ".json"); err != nil {
+			t.Errorf("%s has no JSON sidecar", base)
+			continue
+		}
+		out = append(out, base)
+	}
+	return out
 }

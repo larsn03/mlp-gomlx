@@ -97,7 +97,8 @@ type Training struct {
 	Optimizer          string  `yaml:"optimizer"`
 	LearningRate       float64 `yaml:"learning_rate"`
 	LRSchedule         string  `yaml:"lr_schedule"`
-	LRCycles           int     `yaml:"lr_cycles"` // GoMLX reads this param as an int (§6 gotcha 8).
+	LRCycles           int     `yaml:"lr_cycles"`       // GoMLX reads this param as an int (§6 gotcha 8).
+	LRPeriodSteps      int     `yaml:"lr_period_steps"` // length of ONE cosine period; 0 = derived (§5.4).
 	LRMin              float64 `yaml:"lr_min"`
 	LRWarmUpSteps      int     `yaml:"lr_warmup_steps"`
 	EvalEveryEpochs    int     `yaml:"eval_every_epochs"`
@@ -115,6 +116,10 @@ type Split struct {
 	TrainFraction float64 `yaml:"train_fraction"`
 	Seed          int64   `yaml:"seed"`
 	Strategy      string  `yaml:"strategy"`
+
+	// DomainMarker names the folder that holds real photographs, so --classify can report accuracy per
+	// domain (§2). Default matches split.DefaultMarker; the sync is asserted in split's tests.
+	DomainMarker string `yaml:"domain_marker"`
 }
 
 // Checkpoint holds GoMLX checkpoint knobs.
@@ -168,10 +173,10 @@ func Default() *Config {
 		Training: Training{
 			Seed: 42, Epochs: 60, BatchSize: 64, Optimizer: OptimizerAdam,
 			LearningRate: 0.001, LRSchedule: ScheduleConstant, LRCycles: 1, LRMin: 0.0,
-			LRWarmUpSteps: 0, EvalEveryEpochs: 1, ValidationFraction: 0.0,
+			LRPeriodSteps: 0, LRWarmUpSteps: 0, EvalEveryEpochs: 1, ValidationFraction: 0.0,
 		},
 		Inference:  Inference{BatchSize: 128, Workers: 8},
-		Split:      Split{TrainFraction: 0.6, Seed: 42, Strategy: SplitClassStratified},
+		Split:      Split{TrainFraction: 0.6, Seed: 42, Strategy: SplitClassStratified, DomainMarker: "3500"},
 		Checkpoint: Checkpoint{EveryEpochs: 1, Keep: 3},
 		Paths: Paths{
 			Images: "assets/images", Output: "output",
@@ -271,6 +276,15 @@ func (c *Config) Validate(classes []string) error {
 	}
 	add = enum(add, "training.optimizer", c.Training.Optimizer, Optimizers)
 	add = enum(add, "training.lr_schedule", c.Training.LRSchedule, Schedules)
+	// Plain ranges are checked whatever the schedule is, so a typo in a knob that only bites 60 epochs
+	// later fails at parse time (§5 validation rules).
+	if c.Training.LRWarmUpSteps < 0 || c.Training.LRWarmUpSteps > 100_000 {
+		add("training.lr_warmup_steps", "must be within 0..100000, got %d", c.Training.LRWarmUpSteps)
+	}
+	if c.Training.LRPeriodSteps < 0 || c.Training.LRPeriodSteps > 10_000_000 {
+		add("training.lr_period_steps", "must be within 0..10000000 (0 = derived from the epoch budget), got %d",
+			c.Training.LRPeriodSteps)
+	}
 	if c.Training.LRSchedule != ScheduleConstant {
 		if c.Training.LRCycles < 1 || c.Training.LRCycles > 64 {
 			add("training.lr_cycles", "must be within 1..64 when lr_schedule is a cosine schedule, got %d",
@@ -279,9 +293,6 @@ func (c *Config) Validate(classes []string) error {
 		if !(c.Training.LRMin >= 0) || c.Training.LRMin >= c.Training.LearningRate {
 			add("training.lr_min", "must satisfy 0 <= lr_min < learning_rate (%v), got %v",
 				c.Training.LearningRate, c.Training.LRMin)
-		}
-		if c.Training.LRWarmUpSteps < 0 || c.Training.LRWarmUpSteps > 100_000 {
-			add("training.lr_warmup_steps", "must be within 0..100000, got %d", c.Training.LRWarmUpSteps)
 		}
 	}
 	if c.Training.EvalEveryEpochs < 1 {
@@ -310,6 +321,11 @@ func (c *Config) Validate(classes []string) error {
 		}
 	}
 	add = enum(add, "split.strategy", c.Split.Strategy, Strategies)
+	if strings.TrimSpace(c.Split.DomainMarker) == "" {
+		add("split.domain_marker", "must not be empty (use \"none\" to disable per-domain reporting)")
+	} else if strings.ContainsAny(c.Split.DomainMarker, `/[\`) {
+		add("split.domain_marker", "must be a single folder name, got %q", c.Split.DomainMarker)
+	}
 
 	// checkpoint
 	if c.Checkpoint.EveryEpochs < 1 {
@@ -424,14 +440,18 @@ func (c *Config) ActivationNotes() []string {
 // LRScheduleNotes warns about knobs that only take effect in another mode (§5 validation rules).
 func (c *Config) LRScheduleNotes() []string {
 	if c.Training.LRSchedule == ScheduleConstant {
-		if c.Training.LRCycles != 1 || c.Training.LRMin != 0 || c.Training.LRWarmUpSteps != 0 {
-			return []string{"training.lr_cycles / lr_min / lr_warmup_steps are set but lr_schedule is " +
-				"constant, so they are ignored: training.learning_rate is used from the first to the last step"}
+		if c.Training.LRCycles != 1 || c.Training.LRMin != 0 || c.Training.LRWarmUpSteps != 0 ||
+			c.Training.LRPeriodSteps != 0 {
+			return []string{"training.lr_cycles / lr_period_steps / lr_min / lr_warmup_steps are set but " +
+				"lr_schedule is constant, so they are ignored: training.learning_rate is used from the first " +
+				"to the last step"}
 		}
 		return nil
 	}
 	if c.Training.LRSchedule == ScheduleCosine && c.Training.LRWarmUpSteps != 0 {
-		return []string{"training.lr_warmup_steps is only honoured by lr_schedule: cosine_warmup"}
+		return []string{"training.lr_schedule is cosine but lr_warmup_steps is set — GoMLX warms up for any " +
+			"cosine schedule, so this behaves like lr_schedule: cosine_warmup; say so explicitly to keep the " +
+			"config readable"}
 	}
 	return nil
 }
@@ -454,27 +474,90 @@ func (c *Config) HiddenDimMultiplier() int {
 	return act.HiddenDimMultiplier()
 }
 
+// LayerSpec is one Dense layer of the MLP, gated widths already applied.
+//
+// GoMLX implements a gated activation (swiglu) by splitting the projection's columns in half, so
+// `Dimensions` is what goes to layers.NewDense and `Effective` is what the *next* layer actually sees
+// (see the doc of layers.DenseBuilder.WithActivation and SPEC.md §6 gotcha 9). For relu, sigmoid and
+// every other non-gated name the two are equal.
+type LayerSpec struct {
+	Name       string // scope name under "model", e.g. hidden_0 — it becomes part of the checkpoint
+	Dimensions int    // pre-activation width handed to layers.NewDense
+	Effective  int    // width the following layer sees
+	Output     bool   // the final logits layer carries no activation, so it is never gated
+}
+
+// Layers lists the hidden layers in order, followed by the output layer.
+type Layers []LayerSpec
+
+// Dimensions lists the widths handed to layers.NewDense, output layer included.
+func (ls Layers) Dimensions() []int {
+	out := make([]int, len(ls))
+	for i, l := range ls {
+		out[i] = l.Dimensions
+	}
+	return out
+}
+
+// EffectiveWidths lists the widths the *next* layer sees. They differ from Dimensions for a gated
+// activation: swiglu projects to 512 and hands 256 on (§6 gotcha 9).
+func (ls Layers) EffectiveWidths() []int {
+	out := make([]int, len(ls))
+	for i, l := range ls {
+		out[i] = l.Effective
+	}
+	return out
+}
+
+// Outputs is the number of logits, i.e. the width the classifier ultimately returns.
+func (ls Layers) Outputs() int {
+	if len(ls) == 0 {
+		return 0
+	}
+	return ls[len(ls)-1].Effective
+}
+
+func (c *Config) Layers() Layers {
+	mult := c.HiddenDimMultiplier()
+	out := make(Layers, 0, len(c.Architecture.HiddenLayers)+1)
+	for i, units := range c.Architecture.HiddenLayers {
+		out = append(out, LayerSpec{
+			Name:       fmt.Sprintf("hidden_%d", i),
+			Dimensions: units * mult,
+			Effective:  units,
+		})
+	}
+	return append(out, LayerSpec{
+		Name:       "output",
+		Dimensions: c.Architecture.OutputNeurons,
+		Effective:  c.Architecture.OutputNeurons,
+		Output:     true,
+	})
+}
+
 // LayerWidths returns the widths to hand to layers.NewDense, multiplier already applied: one entry per
 // hidden layer plus the output width. For relu/sigmoid these are the YAML numbers verbatim.
 func (c *Config) LayerWidths() (hidden []int, output int) {
-	mult := c.HiddenDimMultiplier()
-	hidden = make([]int, len(c.Architecture.HiddenLayers))
-	for i, units := range c.Architecture.HiddenLayers {
-		hidden[i] = units * mult
+	ls := c.Layers()
+	hidden = make([]int, 0, len(ls)-1)
+	for _, l := range ls[:len(ls)-1] {
+		hidden = append(hidden, l.Dimensions)
 	}
-	return hidden, c.Architecture.OutputNeurons * mult
+	return hidden, ls[len(ls)-1].Dimensions
 }
 
 // ParameterCount is the trainable-parameter count for the configured MLP, gating multiplier included.
+//
+// A gated layer costs its *pre-activation* width (that is the kernel GoMLX allocates) but hands only
+// Effective columns to the layer above it, so the chain has to be walked layer by layer — the output
+// layer is 6 wide no matter how wide the last hidden layer's gate is.
 func (c *Config) ParameterCount() int {
-	hidden, output := c.LayerWidths()
 	prev := c.FeatureCount()
 	total := 0
-	for _, units := range hidden {
-		total += c.layerParams(prev, units)
-		prev = units
+	for _, l := range c.Layers() {
+		total += c.layerParams(prev, l.Dimensions)
+		prev = l.Effective
 	}
-	total += c.layerParams(prev, output)
 	return total
 }
 

@@ -27,13 +27,15 @@ image:
 
 training:
   seed: 42
-  epochs: 60                    # fixed budget (≈ 4.2 min end-to-end); deliberately no wall-clock cap
+  epochs: 60                    # fixed budget (4 m 48 s end-to-end, measured); no wall-clock cap
   batch_size: 64
   optimizer: adam             # adam | sgd
   learning_rate: 0.001          # the only learning rate there is: flat when lr_schedule: constant,
                                 # and the peak of the curve for the cosine schedules
   lr_schedule: constant         # constant | cosine | cosine_warmup — training only, never affects --classify
   lr_cycles: 1                  # cosine*: decay cycles over the whole run (1 = a single cosine decay)
+  lr_period_steps: 0            # cosine*: steps per cycle; 0 = epochs x steps-per-epoch / lr_cycles.
+                                # Set it by hand only when resuming into a different budget (SPEC.md §5.4).
   lr_min: 0.0                   # cosine*: floor the decay approaches (0 = all the way down)
   lr_warmup_steps: 0            # cosine_warmup*: linear ramp 0 -> learning_rate over this many steps
   eval_every_epochs: 1
@@ -47,6 +49,8 @@ split:
   train_fraction: 0.6
   seed: 42
   strategy: class-stratified  # class-stratified | domain-holdout
+  domain_marker: "3500"       # folder holding real photographs; --classify reports accuracy per domain.
+                              # "none" treats every image as one domain.
 
 checkpoint:
   every_epochs: 1
