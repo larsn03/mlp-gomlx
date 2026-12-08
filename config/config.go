@@ -432,7 +432,7 @@ func (c *Config) ActivationNotes() []string {
 			"parameters roughly double"}
 	case "sigmoid":
 		return []string{"activation: sigmoid saturates on [0,1] inputs and is narrow about the learning " +
-			"rate: measured on this data it ties relu at 0.001 (91.77% vs 91.98% held-out) and never leaves " +
+			"rate: measured on this data it ties relu at 0.001 (91.77% against relu's 91.5-92.0%) and never leaves " +
 			"chance level at 0.005 or 0.01. If the loss sits near 1.79 = ln(6) from the first epoch, lower " +
 			"training.learning_rate — raising it is what kills it here (§5.1)"}
 	}

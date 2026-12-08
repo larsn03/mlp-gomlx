@@ -218,33 +218,39 @@ samples 21846
 
 ### What the ablations say
 
-Five complete train+classify runs on the real data, one YAML key apart each, each into its own
-`--model-dir` so nothing clobbers anything:
+Six complete train+classify runs on the real data, one YAML key apart each, each into its own `--model-dir`
+so nothing clobbers anything — and the `relu` rows are run twice, because one run of anything is inside the
+noise of this backend:
 
 | Activation | Learning rate / schedule | Held-out | Note |
 | --- | --- | --- | --- |
-| `relu` | 0.001, `constant` | 91.98% | last epoch 23 points below the best one |
-| `relu` | 0.001, `cosine` | **94.36% / 93.17%** | two runs of the same YAML; the shipped default |
+| `relu` | 0.001, `constant` | 91.98% / 91.50% | last epoch 23 or 5 points below the best one |
+| `relu` | 0.001, `cosine` | **94.36% / 93.17%** | the shipped default |
 | `sigmoid` | 0.001, `constant` | 91.77% | level with `relu`, within noise |
 | `sigmoid` | 0.005, `cosine` | 16.67% | chance, from step 342 on &mdash; the network is dead |
 | `sigmoid` | 0.01, `constant` | 16.67% | same |
 
-Three conclusions that are worth knowing before editing `config/network.yaml`:
+Four conclusions that are worth knowing before editing `config/network.yaml`:
 
-* **The schedule is worth more than the activation.** One cosine decay over the same 60 epochs buys
-  1.2&ndash;2.4 points &mdash; more than the difference between `relu` and `sigmoid`, and more than the
-  run-to-run noise. That is why `lr_schedule: cosine` ships now.
+* **The schedule is worth more than the activation.** The two arms average 91.74% and 93.77%, and the worse
+  cosine run still beats the better flat-lr one by 1.2 points &mdash; a gap bigger than either arm wanders
+  internally. Cosine also removes what a flat lr cannot control: its *last* epoch came out at 0.6888 and
+  0.8698 in two runs identical but for the luck of the reductions, an 18-point swing that the `best/`
+  checkpoint exists to absorb. That is why `lr_schedule: cosine` ships now.
 * **`sigmoid` is not a worse function here, it is a narrower one.** At 0.001 it keeps pace with `relu` to
   within 30 images of 14 568; at 0.005 every pre-activation is in saturation and the loss never leaves
   ln(6) = 1.79. The textbook reflex &mdash; “it saturates, raise the learning rate” &mdash; is exactly
   backwards on this data, so the config comment and the runtime warning now say which way to turn it.
+* **One run is not a measurement.** The flat-lr pair agreed to half a point, the cosine pair disagreed by
+  1.2. Every single held-out number here carries that much slack, which is why the rows above are paired and
+  why `relu` against `sigmoid` (0.21 apart, one run each) is written up as a tie rather than a result.
 * **One number is not a verdict.** `sigmoid` matched `relu`&rsquo;s total while spending its errors
   differently: 722 of them were `Fahrtrichtung rechts` read as `links`, a left-bias `relu` does not have.
   That is the concrete reason `--classify` prints per-class accuracy and a confusion matrix next to the
   headline rather than underneath it.
 
 And the caveat that makes all of this interpretable: the pure-Go backend is **not bitwise reproducible**.
-Two runs of one YAML with one seed came out 94.36% and 93.17%. `training.seed` fixes the initialisation and
+Two runs of one YAML with one seed came out 94.36% and 93.17%, and the flat-lr pair differed by 0.5. `training.seed` fixes the initialisation and
 the shuffling, not the order in which a multithreaded float32 reduction adds up &mdash; the Go backend picks
 its worker counts from a timed hardware probe cached in `~/.cache/gomlx/compute/hw_probe_v1.json`
 (`GOMLX_BACKEND="go:no_probe"` skips the probing). Anything under about a point is a tie, and the tables

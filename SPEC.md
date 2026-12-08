@@ -462,11 +462,12 @@ Adam, 15 epochs, pure-Go backend, final eval accuracy — i.e. a *smoke* benchma
 | `tanh` | — | 1.0000 |
 
 **Measured, 2026-12-08 (this is why the activation warning below says what it says).** Same network, same
-60 epochs, same split, one YAML key changed each time, scored by `--classify` on 14 568 held-out images:
+60 epochs, same split, one YAML key changed each time, scored by `--classify` on 14 568 held-out images. The
+`relu`-with-a-flat-lr row is two runs of one file, because §8 shows a single run moves by up to 1.2 points:
 
 | activation | `learning_rate` / schedule | held-out |
 | --- | --- | --- |
-| `relu` | 0.001 constant | 91.98% |
+| `relu` | 0.001 constant | 91.98% / 91.50% (two runs) |
 | `relu` | 0.001 cosine | **94.36%** |
 | `sigmoid` | 0.001 constant | 91.77% |
 | `sigmoid` | 0.005 cosine | 16.67% — chance, from step 342 onwards |
@@ -637,15 +638,19 @@ Verified facts about that package, and the two places the shipped mapping deviat
   | `lr_schedule` | `learning_rate` | held-out | in-sample best → last epoch |
   | --- | --- | --- | --- |
   | `constant` | 0.001 | 91.98% | 0.9203 (epoch 52) → **0.6888** |
+  | `constant` | 0.001, *identical re-run* | 91.50% | 0.9211 (epoch 41) → **0.8698** |
   | `cosine` | 0.001 → 0 | **94.36%** | 0.9482 (epoch 57) → 0.9458 |
   | `cosine` | 0.001 → 0, *identical re-run* | **93.17%** | 0.9399 (epoch 54) → 0.9395 |
 
-  `lr_cycles: 1`, `lr_min: 0.0`, everything else shipped. Two things follow. First, cosine is worth
-  **+1.2 to +2.4 points** held-out — the largest effect measured in this project, bigger than the choice of
+  `lr_cycles: 1`, `lr_min: 0.0`, everything else shipped — and **two runs of each row**, because one run of
+  anything is inside the noise of this backend (§8). Two things follow. First, cosine is worth **about two
+  points** held-out: the arms average 91.74% and 93.77%, and the weaker cosine run still beats the stronger
+  flat run by 1.2 — the largest effect measured in this project, bigger than the choice of
   activation (§5.1), and above the ±1 point run-to-run spread of §8 — so `lr_schedule: cosine` is now the
   shipped default. Second, the decay removes the pathology §3.3 had to work around: with a flat lr the last
-  epoch is 23 points worse than the best one and the `best/` checkpoint is load-bearing, while with cosine
-  the last epoch is 0.24 points from the best and the run simply settles. `best/` still earns its place —
+  epoch is 23 points (or, on the re-run, 5 points) worse than the best one and the `best/` checkpoint is
+  load-bearing — the *last* epoch of a flat-lr run moved 18 points between two runs of one YAML — while with
+  cosine the last epoch is 0.24 points from the best and the run simply settles. `best/` still earns its place —
   that 0.24 is worth 35 images — but it is no longer the only reason the project gets a good score.
   (The two cosine rows are the same YAML and the same seed; they differ because the pure-Go backend's
   multithreaded accumulation is not bitwise reproducible — see the reproducibility row in §8.)
@@ -867,7 +872,7 @@ custom logic.
 | checkpoint pair, `[256,128]` + Adam | **4 780 863 B** `.bin` (weights 2.90 MB + two Adam moments 5.80 MB + scalars, less the fp32 rounding) + **5 532 B** `.json`; `keep: 3` + `best/` = **19 MB** for the whole `output/model/` |
 | `--train --resume` on the tiny fixture | epochs continue (13/15 …), `train.log` appended to 15 lines, `TestTrainResumeKeepsTheLogHonest` |
 | **`./mlp --classify` end to end, shipped code, real dataset** (14 568 held-out images, 8 workers, measured 2026-12-08) | **27.1 s** (26.1 s on an earlier run, page cache warm both times) = **24.3 s** decoding (13 839 crops + 729 photos, 0 skipped) + **2.8 s** inference over 114 batches of 128 → **inside the 60 s target**; it prints **93.17% (13 573/14 568)** for the shipped `cosine` model and printed **91.98%** for the `constant`-lr one |
-| **run-to-run reproducibility, pure-Go backend** (same YAML, same `training.seed: 42`, two runs) | in-sample best **0.9482 vs 0.9399**, held-out **94.36% vs 93.17%** — a **±1 point spread**. The seed fixes initialisation and shuffling, not the order of the multithreaded float32 reductions; the Go backend also picks worker counts from a timed DRAM-bandwidth probe cached in `~/.cache/gomlx/compute/hw_probe_v1.json` (`GOMLX_BACKEND="go:no_probe"` skips the probe). **Consequence: differences below ~1 point are ties** — which is how §5.1 and §5.4 read their own tables |
+| **run-to-run reproducibility, pure-Go backend** (same YAML, same `training.seed: 42`, two runs of each of two configs) | held-out **94.36% vs 93.17%** (cosine) and **91.98% vs 91.50%** (constant); in-sample best 0.9482 vs 0.9399, and the flat-lr *last* epoch 0.6888 vs 0.8698. So the seed does not pin the result: the spread is **0.5–1.2 points**. The seed fixes initialisation and shuffling, not the order of the multithreaded float32 reductions; the Go backend also picks worker counts from a timed DRAM-bandwidth probe cached in `~/.cache/gomlx/compute/hw_probe_v1.json` (`GOMLX_BACKEND="go:no_probe"` skips the probe). **Consequence: differences below ~1 point are ties** — which is how §5.1 and §5.4 read their own tables |
 | `--classify --limit 400` (smoke test, same weights) | 0.9 s — 394 images, 91.88%, i.e. the sample is representative of the full run |
 
 Budget / acceptance targets (all derived from the measurements above, 24-core machine):
@@ -973,7 +978,7 @@ path) already ride along with the M4/M5 tests.
 | M5 artifacts | `output/classify.log` (14 569 lines), `output/evaluation.txt`, `output/skipped-images.log` (header only), `output/evaluation.json` | CSV rows carry `image,domain,expected,predicted,correct,confidence,probs`, e.g. `…X-20Y-80.bmp,synthetic,Fahrtrichtung links,Fahrtrichtung rechts,false,0.5164,"0.4836,0.5164,…"`; `evaluation.txt` is the console block plus the version line, so the file alone identifies the build that produced it |
 | M5 guard (fixture) | `TestClassifyConfigGuard`: train → change `epochs`/`learning_rate` → classify; then change `activation: relu → sigmoid` → classify; then `--force`; then reorder `classes.txt` | training-only keys: exit 0 and `matches`; activation change: **exit 1**, prints `MISMATCH`, `changed: architecture.activation`, and both remedies; `--force`: exit 0, prints the mismatch it ignored; reordered labels: exit 1 naming `classes` — the guard is a fingerprint over architecture + image + label order, not a hash of the whole file (§5.3) |
 | M5 guard, real data | `./mlp --classify --config /tmp/sigmoid.yaml` (the shipped config with `activation: relu → sigmoid`) and `./mlp --classify --config output/model/network.yaml` | mismatch: exit **1** after **5 ms** — before any image is decoded — naming `architecture.activation: "relu" → "sigmoid"` and both remedies; stored config: exit **0** and **13 399/14 568 = 91.98%**, identical to the live-config run, so `output/model/` really is self-describing (§5.3) |
-| Ablations (the question §5.1 asks: does the test set prefer `relu` or `sigmoid`?) | five complete `--train` + `--classify` runs on the real data, one YAML key changed each, each into its own `--model-dir output/model-<variant>` | **`relu` 0.001 constant → 91.98%; `relu` 0.001 cosine → 94.36% and 93.17% (two runs); `sigmoid` 0.001 constant → 91.77%; `sigmoid` 0.005 cosine → 16.67%; `sigmoid` 0.01 constant → 16.67%**. Answer: the test set does not prefer one function — it prefers a **learning-rate schedule** (cosine, +1.2…+2.4 points) and a **learning rate that fits the function** (`sigmoid` is dead above 0.001, the opposite of the usual advice). It also shows why one number is not enough: `sigmoid` matches `relu`'s total with a 722-error left-bias that `relu` does not have (§5.1) |
+| Ablations (the question §5.1 asks: does the test set prefer `relu` or `sigmoid`?) | six complete `--train` + `--classify` runs on the real data, one YAML key changed each, each into its own `--model-dir output/model-<variant>` | **`relu` 0.001 constant → 91.98% and 91.50%; `relu` 0.001 cosine → 94.36% and 93.17%; `sigmoid` 0.001 constant → 91.77%; `sigmoid` 0.005 cosine → 16.67%; `sigmoid` 0.01 constant → 16.67%** — six runs, the two `relu` schedules twice each. Answer: the test set does not prefer one function — it prefers a **learning-rate schedule** (cosine, about +2 points, and the worse cosine run still beats the better flat one) and a **learning rate that fits the function** (`sigmoid` is dead above 0.001, the opposite of the usual advice). It also shows why one number is not enough: `sigmoid` matches `relu`'s total with a 722-error left-bias that `relu` does not have (§5.1) |
 | M6 robustness, **file formats the dataset does not contain** | `imagex/formats_test.go` hand-builds BITMAPINFOHEADER files (the `x/image/bmp` encoder can only emit 24/32-bit, so an 8-bit palette file has to be written by hand) and runs them through the shipped 30×30 / `approx_bilinear` / `zeroToOne` options | 8-bit indexed BMP, 24-bit BMP, 1×1 BMP, 200×3 and 3×200 strips, and a PNG all decode to exactly 2 700 features inside [0,1], in RGB **and** luma (`channels: 1`) mode. The load-bearing assertion is the first one: the 8-bit and 24-bit files hold the same picture and must normalise **feature-for-feature identically**, which fails loudly if the palette is ignored or the bottom-up rows are flipped. A 1×1 image must stay flat at 200/255 across all 2 700 features. All pass — so the §1 promise that any image under `assets/images/` is fair game does not depend on the dataset happening to be uniform |
 | M6 robustness, **real data** | truncated two files inside `output/to-be-classified-data` — a 16 MB JPEG cut to 4 000 bytes and an 80×60 BMP cut to 10 bytes — then ran the shipped `./mlp --classify` | exit **0** in 25.8 s: `success rate: 13 571/14 566 = 93.17%`, `skipped images: 2 → output/skipped-images.log`, `classify.log` holds 14 566 rows + header (the bad images appear in neither). Both skip rows carry the right expected class and domain (`synthetic` / `photo`), `stage=decode`, `unexpected EOF` — the denominators §3.4 promises really do exclude what cannot be decoded. Both files restored, run repeated clean (14 568/14 568 decoded, 0 skipped) |
 | Ablation mechanics | `./mlp --train --config /tmp/abl-<variant>.yaml --model-dir output/model-<variant>` then the same for `--classify --json` | `--model-dir` makes comparisons cheap and safe: each variant keeps its own `best/`, `config.sha256` and `network.yaml`, the shipped `output/model` is never clobbered, and each `--classify` guards against *its own* model directory |
@@ -1075,7 +1080,8 @@ rather than something that only shows up in the 5-minute real run.
     `graph 15d9dcde` and kept working against the *old* constant-lr checkpoint after the default changed.
     A config change that only affects the next training run must not brick the model you already have.
 22. **A difference below about one point is a tie here, and the spec says so out loud.** Two runs of one YAML
-    with one seed came out 94.36% and 93.17% held-out, because the pure-Go backend's float32 reductions
+    with one seed came out 94.36% and 93.17% held-out, and the two runs of the flat-lr config 91.98% and
+    91.50%, because the pure-Go backend's float32 reductions
     accumulate in an order that depends on worker counts — chosen from a timed hardware probe cached in
     `~/.cache/gomlx/compute/hw_probe_v1.json` (`GOMLX_BACKEND="go:no_probe"` opts out). `training.seed` fixes
     initialisation and shuffling, nothing more. Every comparison in §5.1 and §5.4 is written with that spread
