@@ -35,7 +35,22 @@ hidden layer:
 architecture:
   hidden_layers: [256, 128]   # input(2700) -> 256 -> 128 -> 6
   output_neurons: 6
+  activation: relu            # relu or sigmoid (or tanh, gelu, swish, ...) - see config/network.yaml
 ```
+
+The activation is a YAML value, and `relu` and `sigmoid` are both fully supported &mdash; nothing is baked
+into the code. Whichever one you train with is written into `output/model/<variant>/network.yaml`, so
+classification always uses the function the weights were trained with:
+
+```sh
+./mlp --train                          # uses activation from config/network.yaml
+./mlp --train --activation=sigmoid     # one-off, recorded with the weights
+./mlp --train --compare=relu,sigmoid   # train + score both, prints a comparison table
+./mlp --classify --variant act-relu-h256x128-30x30x3
+```
+
+Each variant keeps its own weights under `output/model/<variant>/`, and every run appends a row to
+`output/experiments.csv`.
 
 Images are always normalised to 30&times;30 (`image.width` / `image.height` / `image.channels`).
 

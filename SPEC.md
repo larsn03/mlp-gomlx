@@ -75,10 +75,14 @@ assets/images/
 
 ```
 ./mlp --split-data [--config F] [--force] [--dry-run]
-./mlp --train      [--config F] [--epochs N] [--model-dir D]
-./mlp --classify   [--config F] [--model-dir D] [--limit N] [--out F]
+./mlp --train      [--config F] [--activation relu|sigmoid|…] [--hidden 512,256] [--lr F] [--epochs N]
+                   [--compare relu,sigmoid] [--model-dir D] [--resume]
+./mlp --classify   [--config F] [--model-dir D] [--variant NAME] [--limit N] [--out F]
 ./mlp --help | --version
 ```
+
+* `--activation`, `--hidden`, `--lr`, `--epochs` are one-off overrides of `config/network.yaml` (they do not
+  edit that file); the effective values are written to the model's own YAML — see §5.1.
 
 * Exactly one action flag must be given; anything else → usage on stderr + exit code 2.
 * `./mlp` is produced by `go build -o mlp .` (repo root, `CGO_ENABLED=0` works).
@@ -101,7 +105,8 @@ output/
 │   ├── checkpoint-…-step-….json     # GoMLX native checkpoint (see §7)
 │   ├── checkpoint-…-step-….bin
 │   ├── classes.txt
-│   ├── network.yaml                 # the config that produced these weights
+│   ├── network.yaml                 # the EFFECTIVE config of these weights (activation included, §5.1)
+│   ├── preprocess.txt               # e.g. "30x30x3/approx_bilinear/zeroToOne"
 │   └── latest                       # text file with the checkpoint step to load
 ├── train.log                        # per-epoch loss/accuracy history (JSON lines)
 ├── classify.log                     # ← the requested log: expected vs. predicted per image
@@ -206,7 +211,7 @@ Memory: the full training set is `21 846 × 2700 × 4 B ≈ 236 MB` (host) — l
 architecture:
   hidden_layers: [256, 128]     # [] is legal → logistic regression (input → output only)
   output_neurons: 6             # fixed by the dataset: 6 traffic signs
-  activation: relu              # relu | swish | tanh | gelu | leaky_relu | none
+  activation: relu              # DEFAULT relu — switchable in this file only (see §5.1)
   bias: true                    # trainable bias per layer
   layer_norm: false             # optional "layer" normalisation between hidden layers
   dropout: 0.0                  # 0..1, applied between hidden layers (training only)
@@ -252,15 +257,136 @@ paths:
 Validation rules (config loader fails fast with the file, key, and expected type):
 
 * `hidden_layers`: each value `1…4096`, length `0…8`, `output_neurons` must be `1…64` (default 6).
+* `activation`: one of the names in §5.1 (compared case-insensitively); anything else → error that lists
+  the valid names, never a silent fall-back to `relu`.
 * `epochs 1…10_000`, `batch_size 1…2048`, `learning_rate (0, 1)`, `dropout 0…0.9`.
 * Unknown keys → warning (typos in a hand-edited file are the most common failure mode);
   `--config` file missing → error, unless `--defaults-ok`.
 
-Network shape (GoMLX), `D = width*height*channels`:
+### 5.1 Activation function — `relu` and `sigmoid` are both first-class; switch them per command
+
+**Nothing in the code hard-codes an activation.** `relu` and `sigmoid` (and every other GoMLX activation)
+are equal, first-class choices, and **the activation that is used always ends up written in a YAML file**:
+`config/network.yaml` is where you pick it, and `output/model/<variant>/network.yaml` is the record of the
+activation the weights were actually trained with. `relu` is only the value shipped as the starting point.
+Two ways to flip it, neither needs a rebuild:
+
+```
+# 1) the YAML (the canonical place, and what gets recorded with the model)
+#    config/network.yaml
+activation: sigmoid
+./mlp --train
+
+# 2) per command (transient override; --train writes the effective value back into the model's YAML)
+./mlp --train --activation=sigmoid
+./mlp --classify                      # ← reads the activation from the model's own YAML
+
+# 3) try both in one command (images decoded only once)
+./mlp --train --compare=relu,sigmoid
+```
+
+**Precedence:** `--activation` (and likewise `--hidden`, `--lr`, `--epochs`) ⇒ `config/network.yaml` ⇒
+built-in default (`relu`). The flag never edits `config/network.yaml` — it only changes the copy that is
+saved with the model, so the YAML next to the weights is always the truth (see below). Every run prints
+what it resolved: `variant=act-relu-h256x128-30x30x3 activation=Relu params=725382 backend="Go Backend"`.
+
+**The model carries its own YAML.** `--train` writes the *effective* configuration — defaults +
+`config/network.yaml` + command-line overrides merged — to `output/model/<variant>/network.yaml`, with the
+activation line annotated if a flag overrode it:
+
+```yaml
+architecture:
+  hidden_layers: [256, 128]
+  output_neurons: 6
+  activation: sigmoid          # from --activation=sigmoid (config/network.yaml had relu)
+```
+
+Consequences: `--classify` needs no flags at all, `./mlp --train --config output/model/<variant>/network.yaml`
+reproduces that exact model, and a weights directory is self-describing when it is copied elsewhere (the
+same file also fixes the layer sizes, the 30×30 preprocessing and the class list — §3.1/§7).
+
+**Every variant keeps its own weights, so switching is free and reversible.** `output/model/` holds one
+sub-directory per variant, named by a tag built from the settings that change the weights or the inputs
+(`modelx.VariantTag(cfg)` = `act-<activation>-h<layer>x<layer>-<W>x<H>x<C>`):
+
+```
+output/model/
+├── act-relu-h256x128-30x30x3/      # checkpoint .json/.bin + network.yaml + classes.txt + preprocess.txt
+├── act-sigmoid-h256x128-30x30x3/   # same architecture, different weights
+└── latest.txt                      # name of the variant written last → --classify uses it unless --variant NAME
+```
+
+`--classify` reads the variant's own `network.yaml`, so the activation (and the layer sizes and the
+preprocessing) can never disagree with the weights it loads — and `output/evaluation.txt` always names
+the variant it scored. Switching back is just `--variant act-relu-…` or deleting the other directory.
+
+`--compare=relu,sigmoid` (any comma-separated list of activations, `--compare` with `--hidden` variants
+later) trains each variant in turn, classifies each against the same 40 % set, and prints
+
+```
+variant                          params   epochs   train_acc   SUCCESS RATE   photo     synthetic   secs
+act-relu-h256x128-30x30x3        725382      60       0.998          95.3%     44.1%       97.8%     214
+act-sigmoid-h256x128-30x30x3     725382      60       0.996          94.1%     41.7%       96.7%     221
+```
+
+and appends one row per variant to `output/experiments.csv` (timestamp, variant, activation, hidden
+layers, epochs, lr, params, best train acc, test success rate, per-domain rates, seconds) — that file is
+the running record of what was tried, which is the point of not being locked to one activation.
+
+Accepted names — resolved by `activation.FromName(strings.ToLower(name))`; these are exactly the
+spellings GoMLX `v0.28.47` accepts (verified with a throwaway program: **case-insensitive**, underscores
+*not* allowed). All of them work for every hidden layer at once; the output layer is always linear
+(`SparseCategoricalCrossEntropyLogits` applies the softmax internally):
+
+| YAML / flag value | GoMLX constant | Trade-off worth knowing |
+| --- | --- | --- |
+| `relu` | `activation.TypeRelu` | default in the shipped YAML: no gradient decay for `z > 0`, cheap, never saturates on the positive side; dying units possible with a too-high lr |
+| `sigmoid` | `activation.TypeSigmoid` | the classic choice, fully supported: bounded `(0,1)` output, saturates for `\|z\| ≳ 3`, derivative ≤ 0.25 → often wants a larger lr; the only real difference is that one epoch can be slower to make progress |
+| `tanh`, `leakyrelu`, `hardsigmoid`, `hardswish`, `selu`, `softplus` | `activation.Type*` | supported alternates, same one-command switch |
+| `gelu`, `geluapprox` (alias `gelu_pytorch_tanh`) | `TypeGelu`, `TypeGeluApprox` | supported; `gelu` is the usual "maybe better than relu" candidate for an A/B run |
+| `swish`, `silu` | `TypeSwish`, `TypeSilu` | supported (same function, two names) |
+| `swiglu` | `TypeSwiGLU` | ⚠ gated: `HiddenDimMultiplier() == 2`, so `hidden_layers: [256]` really allocates ~2× the neurons — the printed `params=` count is the source of truth |
+| `none` | `TypeNone` | linear stack: the hidden layers collapse mathematically; allowed, `--train` warns |
+
+Notes for the implementation:
+
+* The activation is passed to the fused dense kernel —
+  `layers.NewDense(scope, x, units).WithBias(true).WithActivation(act).Done()` — there is no separate
+  activation node, so all activations cost the same and switching never changes the graph shape
+  (identical variable names/shapes ⇒ `--train` and `--classify` work for any variant).
+* `activation.FromName` **panics** on an unknown name (`"invalid activation name %q: options are …"`);
+  the config package recovers it into a normal error + exit code 2.
+* `--train` prints the resolved activation together with the parameter count, and the **effective**
+  `output/model/<variant>/network.yaml` records it — so a trained checkpoint can always be attributed to
+  the activation that produced it, and `--classify` needs no `--activation` flag at all.
+* Switching `relu → sigmoid` and back never requires deleting a model directory (variable names and shapes
+  are identical, only the weights differ); both variants coexist (§5.1 tree), and `output/evaluation.txt`
+  names the variant + activation it scored.
+
+**Evidence so far** (throwaway prototype, 21 848 synthetic examples of shape 2 700 → `[256,128]` → 6,
+Adam, 15 epochs, pure-Go backend, final eval accuracy on the training data — i.e. a *smoke* benchmark,
+not the traffic signs):
+
+| activation | lr = 0.001 | lr = 0.01 |
+| --- | --- | --- |
+| `relu` | 0.9973 | 0.9982 |
+| `sigmoid` | 1.0000 | 1.0000 |
+| `tanh` | — | 1.0000 |
+
+On that easy task all three saturate the metric, so **the toy benchmark cannot decide between them** —
+which is exactly why `--compare=relu,sigmoid` (§5.1) exists: the decision is made on the real 40 % test
+set, per domain, and logged in `output/experiments.csv`. No code path prefers one of them.
+
+### 5.2 Network shape & loss
+
+Network shape (GoMLX), `D = width*height*channels`, shown here for `activation: relu`:
 
 ```
 [D=2700] → Dense(256, relu, bias) → [optional dropout] → Dense(128, relu, bias) → Dense(6, linear, bias) → logits
 ```
+
+(The `relu` in the diagram is just the shipped default — swap in `sigmoid` in the YAML and the two
+`Dense(...)` blocks evaluate `sigmoid` instead; the shapes and the parameter count do not change.)
 
 Loss = `loss.SparseCategoricalCrossEntropyLogits` (labels are `int64` class indices, shape `[batch,1]`),
 metrics = moving-average sparse-categorical accuracy (train) + mean sparse-categorical accuracy (eval).
@@ -293,6 +419,9 @@ backend := compute.MustNew()
 
 store := model.NewStore()
 _ = store.SetRNGStateFromSeed(cfg.Training.Seed) // reproducible weight init (philox)
+
+// One YAML string selects the activation of every hidden layer (see §5.1); "relu" is the default.
+act := activation.FromName(strings.ToLower(cfg.Architecture.Activation))  // e.g. "relu" → activation.TypeRelu
 
 modelFn := func(scope *model.Scope, spec any, inputs []*graph.Node) (predictions []*graph.Node) {
     scope = scope.In("model")                    // ⚠ call In("model") exactly ONCE per build
@@ -416,18 +545,20 @@ implementation — plain functions and structs.
 
 ```
 main.go                     flags (stdlib flag), action dispatch, exit codes, --version
-config/config.go            Config structs ↔ YAML (gopkg.in/yaml.v3), defaults, validation
-config/network.yaml         shipped default config (the user's tuning surface)
+config/config.go            Config structs ↔ YAML (gopkg.in/yaml.v3), defaults, validation, CLI-override merge
+config/network.yaml         shipped default config (the user's tuning surface: hidden_layers, activation, …)
 imagex/load.go              DecodeFile(path) (image.Image, error)   [bmp/jpeg/png]
 imagex/normalize.go         ToFeatures(img, cfg) []float32          [resize, /255, HWC flatten]
 imagex/batch.go             LoadFolder(root, cfg, workers) → batches with per-image paths/labels
 split/split.go              Walk classes → plan (label, domain, relpath) → stratified split → copy + manifest
 data/load.go                LoadSplit(dir, cfg) (inputs [][]float32, labels [][]int64, meta []Meta, err)
-modelx/model.go             ModelFn(scope, spec, inputs), shape validation against config
-modelx/train.go             Store+Trainer+Loop assembly, per-epoch logging, best-checkpoint tracking
+modelx/model.go             ModelFn(scope, spec, inputs), activation.FromName mapping, shape validation
+modelx/variant.go           VariantTag(cfg) = act-<act>-h<L>x<L>-<W>x<H>x<C>; per-variant model dir + effective YAML writer
+modelx/train.go             Store+Trainer+Loop assembly, per-epoch logging, best-checkpoint tracking, --compare loop
 modelx/infer.go             Fresh store + checkpoint load + Exec, ClassifyBatch → (class, probs)
 modelx/jsonio.go            (v1.1) --export-json / --import-json
 report/log.go               classify.log (CSV writer), evaluation.txt (summary + confusion matrix)
+report/experiment.go        output/experiments.csv append (one row per trained variant, §5.1)
 report/logx.go              train.log (JSON lines), stdout progress helper
 version.go                  `mlp build` version/date via -ldflags
 *_test.go                   unit tests per package (see §10)
@@ -451,12 +582,12 @@ gopkg.in/yaml.v3    v3.0.1              // already a transitive GoMLX dependency
 | # | Deliverable | Acceptance check |
 | --- | --- | --- |
 | **M0** | Repo hygiene: `SPEC.md`, `README.md`, `.gitignore`, `config/network.yaml`, `go.mod` pinned | `git ls-files` shows no `assets/` or `output/` entries |
-| **M1** | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error |
+| **M1** | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error; **table test: every YAML activation name in §5.1 maps to the exact `activation.Type*` constant, `relu` is the default, an unknown name returns an error instead of panicking** |
 | **M2** | `imagex` + unit tests (BMP 80×60 → 2700 floats in [0,1]; JPEG → same; gray/black/white known values) | `go test ./imagex` deterministic; measured ≥ 4 000 images/s |
 | **M3** | `./mlp --split-data` | 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses |
 | **M4** | `./mlp --train` | trains ≥ 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `latest` present, wall time ≤ 8 min |
 | **M5** | `./mlp --classify` | `classify.log` has exactly 14 568 rows; stdout prints `SUCCESS RATE: xx.xx%` + per-domain/per-class breakdown + confusion matrix; `evaluation.txt` written; reruns are deterministic (same file, same rate) |
-| **M6** | Robustness & polish | `--help`, missing-model error message, unreadable-image warning (never abort), `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty |
+| **M6** | Robustness & polish + the activation A/B | `--help`, missing-model error message, unreadable-image warning (never abort), `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty; **`./mlp --train --activation=relu`, then `--activation=sigmoid`, then `--compare=relu,sigmoid` — all without rebuilding: two variant directories survive, `--classify --variant=…` scores each, `output/experiments.csv` holds both rows, and re-running `--activation=relu` reproduces the first run's rate within run-to-run noise** |
 | **M7** (stretch) | `--export-json`/`--import-json`, tensor cache, `domain-holdout` split, `layer_norm`/`dropout` ablations | JSON round-trip: `--import-json` + `--classify` reproduces the same success rate bit-for-bit |
 
 Test strategy: unit tests for `config`, `imagex`, `split` (pure, fast, no GoMLX); one `modelx`
@@ -474,6 +605,10 @@ that single test guards §6's five API gotchas and §7's reload path.
 | JPEG decode is the bottleneck (140 ms/image) | parallel decoders (8), and the optional `.cache` tensors (M7) |
 | Train/test leakage from near-duplicate synthetic variants | documented in §3.2, reported per domain; `split.strategy: domain-holdout` available for an honest number |
 | MLP on 2 700 raw pixels may under-fit the subtle class 3 vs 4 difference | confusion matrix + worst-pairs report makes it visible; the YAML makes `hidden_layers: [512,256,128]` a one-line experiment; `layer_norm`/`dropout` already in the config surface |
+* Someone switches `relu → sigmoid` (or `none` / `swiglu`) and gets a worse score, or loses the weights of
+  the other variant | every variant keeps its own directory + config (§5.1), `--compare` scores both in one
+  command, `output/experiments.csv` records every run, `--train` prints the resolved activation and
+  parameter count, and `none`/`swiglu` emit an explicit warning |
 | Config drift between `--train` and `--classify` (e.g. 30×30 vs 32×32) | config + `preprocess.txt` + `classes.txt` are copied into `output/model/`; mismatch ⇒ hard error unless `--force` |
 | GoMLX API churn (v0.28.x moves fast: `retrain` → `ml/train`, `simplego` → `gobackend`) | pin `v0.28.47` in `go.mod`/`go.sum`; the five verified call signatures live in §6 so an upgrade is a diff, not an archaeology dig |
 | Checkpoint contains optimizer + metric variables with UUID names | verified harmless on load; `--export-json` filters to `/model/**` only |

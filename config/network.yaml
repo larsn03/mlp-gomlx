@@ -5,7 +5,13 @@
 architecture:
   hidden_layers: [256, 128]   # 2700 -> 256 -> 128 -> 6
   output_neurons: 6           # six traffic signs
-  activation: relu            # relu | swish | tanh | gelu | leaky_relu | none
+  activation: relu            # which function each hidden layer uses; relu and sigmoid are both
+                              # first-class choices - set whichever you want to train with and ./mlp
+                              # --train will record it next to the weights. Accepted (case-insensitive):
+                              # relu sigmoid tanh gelu geluapprox swish silu leakyrelu hardsigmoid
+                              # hardswish selu softplus swiglu none
+                              # one-off override without editing this file: ./mlp --train --activation=sigmoid
+                              # try both in one run:               ./mlp --train --compare=relu,sigmoid
   bias: true
   layer_norm: false
   dropout: 0.0
