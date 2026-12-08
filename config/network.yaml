@@ -5,13 +5,14 @@
 architecture:
   hidden_layers: [256, 128]   # 2700 -> 256 -> 128 -> 6
   output_neurons: 6           # six traffic signs
-  activation: relu            # which function each hidden layer uses; relu and sigmoid are both
-                              # first-class choices - set whichever you want to train with and ./mlp
-                              # --train will record it next to the weights. Accepted (case-insensitive):
+  activation: relu            # the function every hidden layer applies. relu and sigmoid are both
+                              # first-class choices - change this line and retrain to try the other one.
+                              # Accepted (case-insensitive, no underscores):
                               # relu sigmoid tanh gelu geluapprox swish silu leakyrelu hardsigmoid
                               # hardswish selu softplus swiglu none
-                              # one-off override without editing this file: ./mlp --train --activation=sigmoid
-                              # try both in one run:               ./mlp --train --compare=relu,sigmoid
+                              # NB: this file is also read by ./mlp --classify, because the checkpoint
+                              # holds only weights - the activation lives here. --train copies it into
+                              # output/model/ and --classify refuses if the two disagree (SPEC.md 5.3).
   bias: true
   layer_norm: false
   dropout: 0.0

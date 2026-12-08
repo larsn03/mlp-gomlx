@@ -38,19 +38,27 @@ architecture:
   activation: relu            # relu or sigmoid (or tanh, gelu, swish, ...) - see config/network.yaml
 ```
 
-The activation is a YAML value, and `relu` and `sigmoid` are both fully supported &mdash; nothing is baked
-into the code. Whichever one you train with is written into `output/model/<variant>/network.yaml`, so
-classification always uses the function the weights were trained with:
+The activation is a YAML value too, and `relu` and `sigmoid` are both fully supported &mdash; nothing is
+baked into the code. Switch it, retrain, and the new function is used everywhere:
 
-```sh
-./mlp --train                          # uses activation from config/network.yaml
-./mlp --train --activation=sigmoid     # one-off, recorded with the weights
-./mlp --train --compare=relu,sigmoid   # train + score both, prints a comparison table
-./mlp --classify --variant act-relu-h256x128-30x30x3
+```yaml
+  activation: sigmoid        # was: relu
 ```
 
-Each variant keeps its own weights under `output/model/<variant>/`, and every run appends a row to
-`output/experiments.csv`.
+```sh
+./mlp --train              # trains with the activation from config/network.yaml
+./mlp --classify           # rebuilds the graph with that same activation, then classifies
+```
+
+There are no `--activation` / `--hidden` flags on purpose: a GoMLX checkpoint stores only the numbers, not
+the activation function or the image resizing, so the config *is* half of the model. `--train` therefore
+copies `config/network.yaml` into `output/model/` and `--classify` verifies the live config against it &mdash;
+if you changed `activation` without retraining, classification refuses instead of quietly scoring the
+wrong function. To score an existing checkpoint with the settings it was trained with:
+
+```sh
+./mlp --classify --config output/model/network.yaml
+```
 
 Images are always normalised to 30&times;30 (`image.width` / `image.height` / `image.channels`).
 
