@@ -55,9 +55,12 @@ type EpochReport struct {
 	EvalAcc  float64 `json:"eval_acc"`
 	Secs     float64 `json:"secs"`
 
-	// Best and Step are for the CLI's progress line; they are deliberately not in the log line.
-	Best bool  `json:"-"`
-	Step int64 `json:"-"`
+	// Step is the trainer's global step at the end of the epoch: the one number that proves an epoch ran
+	// batches at all, and the only way to check --resume's arithmetic from the file alone (§6 gotcha 14).
+	Step int64 `json:"step"`
+
+	// Best is for the CLI's progress line; a checkpoint being "best" is already implied by the sequence.
+	Best bool `json:"-"`
 }
 
 // TrainOptions is what --train needs: a validated config, the labels, and where to write.
@@ -294,15 +297,21 @@ func Train(ctx context.Context, opt TrainOptions) (*TrainResult, error) {
 		if err != nil {
 			return res, fmt.Errorf("epoch %d: %w", epoch, err)
 		}
-		trainVals := values(trainer.TrainMetrics(), trainTensors)
+		trainVals, readErr := values(trainer.TrainMetrics(), trainTensors)
 		finalize(trainTensors)
+		if readErr != nil {
+			return res, fmt.Errorf("epoch %d: train metrics: %w", epoch, readErr)
+		}
 
 		evalTensors, err := trainer.Eval(gds)
 		if err != nil {
 			return res, fmt.Errorf("epoch %d: eval: %w", epoch, err)
 		}
-		evalVals := values(trainer.EvalMetrics(), evalTensors)
+		evalVals, readErr := values(trainer.EvalMetrics(), evalTensors)
 		finalize(evalTensors)
+		if readErr != nil {
+			return res, fmt.Errorf("epoch %d: eval metrics: %w", epoch, readErr)
+		}
 
 		if trainLossKey == "" {
 			if trainLossKey, err = mustKey(trainVals, "train", "moving average loss", "loss"); err != nil {
@@ -349,7 +358,15 @@ func Train(ctx context.Context, opt TrainOptions) (*TrainResult, error) {
 		// The step counter tells us how many batches the loop really ran; if that ever differs from the
 		// number derived above, --resume's epoch numbering would drift, so say so once.
 		if epoch == startEpoch+1 {
-			if measured := int(rep.Step) - stepsBefore; measured != steps && measured > 0 {
+			measured := int(rep.Step) - stepsBefore
+			if measured <= 0 {
+				// The metrics for an epoch with no batches are the accumulators' starting values, which
+				// look exactly like a model that has converged to nothing. Better to fail than to log them.
+				return res, fmt.Errorf(
+					"epoch %d ran %d steps (global step stayed at %d): the training loop produced no batch, "+
+						"so any number logged for it would be a starting value rather than a measurement", epoch, measured, rep.Step)
+			}
+			if measured != steps {
 				res.Warnings = append(res.Warnings, fmt.Sprintf(
 					"the training loop ran %d steps in the first epoch, expected %d (%d images / batch %d) — "+
 						"--resume numbers the epochs by the measured value", measured, steps, ds.Count(),
@@ -439,15 +456,24 @@ func firstSkip(skipped []imagex.Skipped) string {
 
 // values zips metric names with the tensors the loop or Eval returned: they come back 1-to-1 in
 // registration order (§6 gotcha 5).
-func values(metricList []metric.Interface, out []*tensors.Tensor) map[string]float64 {
+//
+// A metric whose value cannot be read is an error rather than a zero. A zero in the loss column of
+// train.log is indistinguishable from a model that has converged to nothing, which is the one thing a
+// reader of that file is not supposed to have to guess about — and it has been observed to happen
+// intermittently on resumed runs, where the swallowed error turned into three epochs of `loss 0`.
+func values(metricList []metric.Interface, out []*tensors.Tensor) (map[string]float64, error) {
 	res := make(map[string]float64, len(metricList))
 	for i, m := range metricList {
 		if i >= len(out) || out[i] == nil {
 			continue
 		}
-		res[strings.ToLower(m.Name())] = scalarOf(out[i])
+		v, err := scalarOf(out[i])
+		if err != nil {
+			return nil, fmt.Errorf("metric %q: %w", m.Name(), err)
+		}
+		res[strings.ToLower(m.Name())] = v
 	}
-	return res
+	return res, nil
 }
 
 // finalize releases the memory behind a batch of metric tensors, the way GoMLX's own training loop does
@@ -493,23 +519,24 @@ func quoteAll(in []string) []string {
 // value reads a key that mustKey resolved.
 func value(values map[string]float64, key string) float64 { return values[key] }
 
-// scalarOf converts a scalar metric tensor to float64, whatever dtype GoMLX handed back.
-func scalarOf(t *tensors.Tensor) float64 {
+// scalarOf converts a scalar metric tensor to float64, whatever dtype GoMLX handed back — but only if
+// it really handed back a scalar it can read.
+func scalarOf(t *tensors.Tensor) (float64, error) {
 	raw, err := t.ValueSafe()
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("value not readable (%s): %w", t.Shape(), err)
 	}
 	switch x := raw.(type) {
 	case float32:
-		return float64(x)
+		return float64(x), nil
 	case float64:
-		return x
+		return x, nil
 	case int32:
-		return float64(x)
+		return float64(x), nil
 	case int64:
-		return float64(x)
+		return float64(x), nil
 	default:
-		return 0
+		return 0, fmt.Errorf("value came back as %T, want a float or int scalar", raw)
 	}
 }
 

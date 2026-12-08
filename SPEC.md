@@ -187,7 +187,7 @@ output/
 
    ```
    epoch  54/60 · 342 steps · loss 0.1379 · train 0.9637 · eval 0.9266 · 4.1s · best
-   {"epoch":54,"steps":342,"loss":0.1379,"train_acc":0.9637,"eval_acc":0.9266,"secs":4.1}
+   {"epoch":54,"steps":342,"loss":0.1379,"train_acc":0.9637,"eval_acc":0.9266,"secs":4.1,"step":18468}
    ```
 
    `train_acc` is the moving average over the batches *inside* that epoch; `eval_acc` is a full pass with
@@ -802,6 +802,16 @@ Verified API gotchas (each one cost a panic in the prototype, so they are part o
     epochs as `"loss":0, "eval_acc":0` — indistinguishable from a model that scored nothing. `train.log` also
     has to *append* on resume, and the epoch numbering has to come from the restored global step.
     `TestTrainResumeKeepsTheLogHonest` pins all three.
+    **The same failure mode came back a second time from a different direction**, which is why the code now
+    refuses the ambiguity outright rather than relying on the guard being written correctly: a metric tensor
+    whose `ValueSafe()` fails (or which comes back as an unexpected dtype) used to be swallowed and logged as
+    `0`, and on a resumed fixture run that produced three epochs of `"loss":0` about one run in twenty —
+    intermittent, invisible, and exactly the "did training work?" question the file exists to answer. Now
+    `values()` returns the error and the epoch fails loudly, and an epoch whose global step did not advance
+    is an error too, because the numbers it would log are the accumulators' starting values. The log line
+    carries `"step"` for precisely that check. Thirty clean `-race` runs afterwards is not proof the
+    intermittency is gone; it is proof that if it comes back it arrives as an error naming the metric, and not
+    as a column of plausible zeros.
 
 Reproducibility: data order is fixed by `split.seed`/`training.seed`, weight init by
 `SetRNGStateFromSeed`. Small run-to-run jitter is acceptable and must be mentioned in `README.md`

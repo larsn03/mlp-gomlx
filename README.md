@@ -29,7 +29,8 @@ Results are logged in `output/`:
   as, and the six softmax scores (`grep ',false,'` is the mistake list)
 * `output/evaluation.txt` &mdash; success rate, per-class and per-domain accuracy, confusion matrix (the same
   block the console printed, with the version line on top); `output/evaluation.json` with `--json`
-* `output/train.log` &mdash; per-epoch loss/accuracy history
+* `output/train.log` &mdash; one JSON line per epoch: loss, both accuracies, seconds, and the global step,
+  so `--resume`&rsquo;s arithmetic can be checked from the file rather than trusted
 * `output/decode-report.txt` + `output/undecodable.csv` &mdash; `--split-data` decodes every one of the
   36 414 images first to prove the tree is readable (today: 0 undecodable)
 * `output/skipped-images.log` &mdash; images `--classify` could not decode; they are excluded from the

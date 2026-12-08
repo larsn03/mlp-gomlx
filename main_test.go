@@ -415,7 +415,7 @@ func TestTrainEndToEnd(t *testing.T) {
 		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
 			t.Fatalf("train.log line %d is not JSON: %v\n%s", i+1, err, ln)
 		}
-		for _, key := range []string{"epoch", "steps", "loss", "train_acc", "eval_acc", "secs"} {
+		for _, key := range []string{"epoch", "steps", "loss", "train_acc", "eval_acc", "secs", "step"} {
 			if _, ok := rec[key]; !ok {
 				t.Errorf("train.log line %d lacks %q: %s", i+1, key, ln)
 			}
@@ -542,9 +542,15 @@ func TestTrainResumeKeepsTheLogHonest(t *testing.T) {
 		seen[ep] = true
 		loss, _ := rec["loss"].(float64)
 		acc, _ := rec["eval_acc"].(float64)
+		// Every epoch has to move the global step by a full epoch's worth of batches: that is the check
+		// the zero-filled log line used to stand in for, and it is the one --resume can get wrong.
+		step, _ := rec["step"].(float64)
+		if want := float64((i + 1) * 6); step != want {
+			t.Errorf("train.log epoch %v: global step %v, want %v (6 batches per epoch × %d epochs, so --resume's numbering can be checked from the file)", ep, step, want, i+1)
+		}
 		if loss <= 0 || acc <= 0 {
-			t.Errorf("train.log epoch %v: loss %v, eval_acc %v — a resumed epoch reported nothing, which "+
-				"usually means it ran zero steps", ep, loss, acc)
+			t.Errorf("train.log epoch %v: loss %v, eval_acc %v — a zero in that file is neither a measurement "+
+				"nor an error, and the raw record is:\n%s", ep, loss, acc, ln)
 		}
 	}
 }
