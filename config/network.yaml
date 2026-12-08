@@ -1,0 +1,48 @@
+# Network and pipeline configuration for ./mlp
+# See SPEC.md §5 for the meaning and valid range of every key.
+
+# The MLP itself: one entry per hidden layer, the number is the neurons in that layer.
+architecture:
+  hidden_layers: [256, 128]   # 2700 -> 256 -> 128 -> 6
+  output_neurons: 6           # six traffic signs
+  activation: relu            # relu | swish | tanh | gelu | leaky_relu | none
+  bias: true
+  layer_norm: false
+  dropout: 0.0
+
+image:
+  width: 30
+  height: 30
+  channels: 3                 # 1 = luma, 3 = RGB -> 2700 input features
+  resample: approx_bilinear   # approx_bilinear | bilinear | catmull_rom | nearest
+  normalize: zeroToOne        # zeroToOne | meanStd
+  pad_square: false
+
+training:
+  seed: 42
+  epochs: 60
+  batch_size: 64
+  optimizer: adam             # adam | sgd
+  learning_rate: 0.001
+  eval_every_epochs: 1
+  validation_fraction: 0.0
+
+inference:
+  batch_size: 128
+  workers: 8
+
+split:
+  train_fraction: 0.6
+  seed: 42
+  strategy: class-stratified  # class-stratified | domain-holdout
+
+checkpoint:
+  every_epochs: 1
+  keep: 3
+
+paths:
+  images: assets/images
+  output: output
+  training_data: output/training-data
+  to_be_classified_data: output/to-be-classified-data
+  model: output/model

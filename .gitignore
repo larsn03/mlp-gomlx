@@ -1,0 +1,15 @@
+# Input data (36k images) and generated data stay local.
+/assets/
+/output/
+
+# Build artifacts.
+/mlp
+/mlp.exe
+/bin/
+*.test
+*.out
+
+# Local scratch / caches.
+.cache/
+*.log
+.DS_Store
