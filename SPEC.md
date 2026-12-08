@@ -102,12 +102,14 @@ output/
 ├── training-data/<Class>/<same-relative-path-as-source>/…
 ├── to-be-classified-data/<Class>/…
 ├── model/
-│   ├── checkpoint-…-step-….json     # GoMLX native checkpoint (see §7)
-│   ├── checkpoint-…-step-….bin
-│   ├── classes.txt
-│   ├── network.yaml                 # the EFFECTIVE config of these weights (activation included, §5.1)
-│   ├── preprocess.txt               # e.g. "30x30x3/approx_bilinear/zeroToOne"
-│   └── latest                       # text file with the checkpoint step to load
+│   ├── <variant>/                       # e.g. act-relu-h256x128-30x30x3/  (§5.1)
+│   │   ├── checkpoint-…-step-….json     # GoMLX native checkpoint (see §7)
+│   │   ├── checkpoint-…-step-….bin
+│   │   ├── checkpoint-latest.txt        # the step to load (newest / best)
+│   │   ├── classes.txt
+│   │   ├── network.yaml                 # the EFFECTIVE config of these weights, activation included (§5.1)
+│   │   └── preprocess.txt               # e.g. "30x30x3/approx_bilinear/zeroToOne"
+│   └── latest.txt                       # name of the variant written last → --classify default
 ├── train.log                        # per-epoch loss/accuracy history (JSON lines)
 ├── classify.log                     # ← the requested log: expected vs. predicted per image
 └── evaluation.txt                   # human-readable summary: success rate, per-class, confusion matrix
@@ -145,7 +147,7 @@ output/
 3. Build the model (§5) and the trainer (§6), then run `training.epochs` epochs, printing/ logging
    one JSON line per epoch: `{"epoch":1,"steps":342,"loss":1.79,"train_acc":0.24,"eval_acc":0.31,"secs":3.1}`.
 4. Save a checkpoint after every `checkpoint.every_epochs` (default 1) and always one final save;
-   keep the best-by-eval-accuracy one in memory and make sure it is what `latest` points to.
+   keep the best-by-eval-accuracy one in memory and make sure it is what `checkpoint-latest.txt` points to.
 5. Refuse to start (exit 1) if the training-data tree is empty; warn if a `model/` dir already exists
    (it is re-created, i.e. training restarts from scratch unless `--resume`).
 
@@ -194,7 +196,7 @@ The pipeline is a pure function `image file → []float32` and is **never baked 
 6. Optional `image.pad_square: true` (v1.x) letterboxes onto a neutral background first, to remove the
    aspect distortion for the square real photos; off by default.
 
-The exact preprocessing parameters are part of the model artifact (`output/model/network.yaml`) and a
+The exact preprocessing parameters are part of the model artifact (`output/model/<variant>/network.yaml`) and a
 short fingerprint (`"30x30x3/approx_bilinear/zeroToOne"`) is stored in `output/model/preprocess.txt` and
 re-validated at `--classify` time.
 
@@ -508,8 +510,9 @@ Decision:
   decimal-array JSON as the primary format (3–10× the size, slower, no benefit — the JSON sidecar already
   gives inspection).
 
-`output/model/latest` (a one-line text file naming the checkpoint step) is written by `--train`;
-`--classify` loads through the same handler, so "keep N checkpoints + newest wins" needs no custom logic.
+`output/model/<variant>/checkpoint-latest.txt` (a one-line text file naming the checkpoint step) is written
+by `--train`; `--classify` loads through the same handler, so "keep N checkpoints + newest wins" needs no
+custom logic.
 
 ---
 
@@ -585,7 +588,7 @@ gopkg.in/yaml.v3    v3.0.1              // already a transitive GoMLX dependency
 | **M1** | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error; **table test: every YAML activation name in §5.1 maps to the exact `activation.Type*` constant, `relu` is the default, an unknown name returns an error instead of panicking** |
 | **M2** | `imagex` + unit tests (BMP 80×60 → 2700 floats in [0,1]; JPEG → same; gray/black/white known values) | `go test ./imagex` deterministic; measured ≥ 4 000 images/s |
 | **M3** | `./mlp --split-data` | 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses |
-| **M4** | `./mlp --train` | trains ≥ 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `latest` present, wall time ≤ 8 min |
+| **M4** | `./mlp --train` | trains ≥ 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `checkpoint-latest.txt` + the effective `network.yaml` present, wall time ≤ 8 min |
 | **M5** | `./mlp --classify` | `classify.log` has exactly 14 568 rows; stdout prints `SUCCESS RATE: xx.xx%` + per-domain/per-class breakdown + confusion matrix; `evaluation.txt` written; reruns are deterministic (same file, same rate) |
 | **M6** | Robustness & polish + the activation A/B | `--help`, missing-model error message, unreadable-image warning (never abort), `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty; **`./mlp --train --activation=relu`, then `--activation=sigmoid`, then `--compare=relu,sigmoid` — all without rebuilding: two variant directories survive, `--classify --variant=…` scores each, `output/experiments.csv` holds both rows, and re-running `--activation=relu` reproduces the first run's rate within run-to-run noise** |
 | **M7** (stretch) | `--export-json`/`--import-json`, tensor cache, `domain-holdout` split, `layer_norm`/`dropout` ablations | JSON round-trip: `--import-json` + `--classify` reproduces the same success rate bit-for-bit |
@@ -609,7 +612,7 @@ that single test guards §6's five API gotchas and §7's reload path.
   the other variant | every variant keeps its own directory + config (§5.1), `--compare` scores both in one
   command, `output/experiments.csv` records every run, `--train` prints the resolved activation and
   parameter count, and `none`/`swiglu` emit an explicit warning |
-| Config drift between `--train` and `--classify` (e.g. 30×30 vs 32×32) | config + `preprocess.txt` + `classes.txt` are copied into `output/model/`; mismatch ⇒ hard error unless `--force` |
+| Config drift between `--train` and `--classify` (e.g. 30×30 vs 32×32) | the effective config (incl. activation) + `preprocess.txt` + `classes.txt` are written into the variant's own `output/model/<variant>/`; mismatch ⇒ hard error unless `--force` |
 | GoMLX API churn (v0.28.x moves fast: `retrain` → `ml/train`, `simplego` → `gobackend`) | pin `v0.28.47` in `go.mod`/`go.sum`; the five verified call signatures live in §6 so an upgrade is a diff, not an archaeology dig |
 | Checkpoint contains optimizer + metric variables with UUID names | verified harmless on load; `--export-json` filters to `/model/**` only |
 | Unicode class names (`straße`, `ähren`) | names are NFC on disk; comparisons are byte-wise; tests include `Vorfahrtsstraße`; CSV is UTF-8 |
