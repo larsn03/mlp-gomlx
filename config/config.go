@@ -431,8 +431,10 @@ func (c *Config) ActivationNotes() []string {
 			"HiddenDimMultiplier (2), so the graph really holds [512,256] for hidden_layers [256,128] and the " +
 			"parameters roughly double"}
 	case "sigmoid":
-		return []string{"activation: sigmoid saturates on [0,1] inputs; if its accuracy trails relu, raise " +
-			"training.learning_rate and/or set training.lr_schedule: cosine before blaming the function (§5.1)"}
+		return []string{"activation: sigmoid saturates on [0,1] inputs and is narrow about the learning " +
+			"rate: measured on this data it ties relu at 0.001 (91.77% vs 91.98% held-out) and never leaves " +
+			"chance level at 0.005 or 0.01. If the loss sits near 1.79 = ln(6) from the first epoch, lower " +
+			"training.learning_rate — raising it is what kills it here (§5.1)"}
 	}
 	return nil
 }

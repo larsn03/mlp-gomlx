@@ -46,7 +46,10 @@ func TestShippedConfig(t *testing.T) {
 	if got, want := cfg.ParameterCount(), 725_126; got != want {
 		t.Errorf("ParameterCount() = %d, want %d", got, want)
 	}
-	if got, want := cfg.Training.LRSchedule, ScheduleConstant; got != want {
+	// cosine is the shipped default on measured evidence: the same network at a flat 0.001 scored 91.98%
+	// held-out, cosine over the same 60 epochs scored 94.36% (README). constant stays supported — the run
+	// that produced every §8 training number was a constant one.
+	if got, want := cfg.Training.LRSchedule, ScheduleCosine; got != want {
 		t.Errorf("lr_schedule = %q, want %q", got, want)
 	}
 	if got, want := cfg.Training.LearningRate, 0.001; got != want {

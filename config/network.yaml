@@ -7,6 +7,8 @@ architecture:
   output_neurons: 6           # six traffic signs
   activation: relu            # the function every hidden layer applies. relu and sigmoid are both
                               # first-class choices - change this line and retrain to try the other one.
+                              # Measured here: relu 0.001+cosine 94.36%, relu 0.001+constant 91.98%,
+                              # sigmoid 0.001+constant 91.77%, sigmoid 0.005 or 0.01 = chance (SPEC 5.1).
                               # Accepted (case-insensitive, no underscores):
                               # relu sigmoid tanh gelu geluapprox swish silu leakyrelu hardsigmoid
                               # hardswish selu softplus swiglu none
@@ -27,12 +29,17 @@ image:
 
 training:
   seed: 42
-  epochs: 60                    # fixed budget (4 m 48 s end-to-end, measured); no wall-clock cap
+  epochs: 60                    # fixed budget (4 m 48 s with a flat lr, 4 m 58 s with cosine, measured);
+                                # no wall-clock cap, so a run is fully described by this file
   batch_size: 64
   optimizer: adam             # adam | sgd
   learning_rate: 0.001          # the only learning rate there is: flat when lr_schedule: constant,
                                 # and the peak of the curve for the cosine schedules
-  lr_schedule: constant         # constant | cosine | cosine_warmup — training only, never affects --classify
+  lr_schedule: cosine           # constant | cosine | cosine_warmup — training only, never affects --classify.
+                                # cosine is the default because it measured better: 93.17% and 94.36% on the
+                                # held-out 40% (two runs of this file) against 91.98% for the same network at a
+                                # flat 0.001, and the last epoch then lands on the best epoch instead of
+                                # decaying away from it. See README "What the ablations say".
   lr_cycles: 1                  # cosine*: decay cycles over the whole run (1 = a single cosine decay)
   lr_period_steps: 0            # cosine*: steps per cycle; 0 = epochs x steps-per-epoch / lr_cycles.
                                 # Set it by hand only when resuming into a different budget (SPEC.md §5.4).

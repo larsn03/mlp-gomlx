@@ -73,23 +73,27 @@ Images are always normalised to 30&times;30 (`image.width` / `image.height` / `i
 
 ### The learning rate is YAML too
 
-`relu` and `sigmoid` do not want the same learning rate, so the schedule is config rather than code &mdash;
-otherwise one of the two activations loses for the wrong reason:
+`relu` and `sigmoid` tolerate very different learning rates &mdash; `sigmoid` is dead at 0.005, where `relu`
+is comfortable &mdash; so the rate and the schedule are config rather than code, otherwise one of the two
+activations loses for the wrong reason:
 
 ```yaml
 training:
   learning_rate: 0.001      # flat value with lr_schedule: constant, and the peak for the cosine variants
-  lr_schedule: constant     # constant | cosine | cosine_warmup
+  lr_schedule: cosine       # constant | cosine | cosine_warmup
   lr_cycles: 1              # cosine*: a single cosine decay over the whole run
   lr_min: 0.0               # cosine*: where the decay bottoms out
   lr_warmup_steps: 0        # cosine_warmup*: linear ramp up to learning_rate
   lr_period_steps: 0        # cosine*: steps in one cosine; 0 = epochs × steps-per-epoch ÷ lr_cycles
 ```
 
-With the default `lr_schedule: constant` that one `learning_rate` is what every step uses, first to last;
-there is no other learning rate anywhere in the program. The schedule only affects training (GoMLX
-documents no effect on evaluation or inference), so changing it never invalidates a checkpoint, and
-`--train` prints the resolved policy (`lr=0.001 schedule=constant`) plus the cosine period it derived.
+Switch `lr_schedule` to `constant` and that one `learning_rate` is what every step uses, first to last;
+there is no other learning rate anywhere in the program. The shipped default is `cosine`, because it
+measured 1.2&ndash;2.4 points better than a flat 0.001 on the held-out set (see “What the ablations say”).
+The schedule only affects training (GoMLX documents no effect on evaluation or inference), so changing it
+never invalidates a checkpoint &mdash; `./mlp --classify` printed the same `graph 15d9dcde` and kept scoring
+the old flat-lr weights after that default changed &mdash; and `--train` prints the resolved policy
+(`lr=0.001 schedule=cosine cycles=1 min=0 warmup=0`) plus the cosine period it derived.
 GoMLX has no separate warm-up schedule &mdash; a cosine schedule with `lr_warmup_steps` set warms up &mdash;
 so `lr_schedule: cosine` combined with a non-zero `lr_warmup_steps` warns and behaves like
 `cosine_warmup` rather than silently disagreeing with the YAML.
@@ -101,8 +105,11 @@ All three commands are measured on this machine (24 cores, pure-Go backend, no G
 | Command | Time | What dominates |
 | --- | --- | --- |
 | `--split-data` | **49 s** | 47 s decoding all 36 414 images; the copy itself is 1 s |
-| `--train` (default `[256, 128]`, 60 epochs) | **4 m 48 s** | 30 s decoding + 60 × 4.30 s of epochs, eval included |
-| `--classify` (14 568 held-out images) | **26.1 s** | 23.2 s decoding &mdash; 729 of the images are 3750×3750 JPEGs; inference is 2.8 s |
+| `--train` (default `[256, 128]`, 60 epochs, `lr_schedule: cosine`) | **4 m 58 s** | 30 s decoding + 60 × 4.41 s of epochs, eval included |
+| `--train` with `lr_schedule: constant` | **4 m 48 s** | the schedule costs ~0.1 s/epoch and buys 1.2&ndash;2.4 held-out points |
+| `--classify` (14 568 held-out images) | **27.1 s** | 24.3 s decoding &mdash; 729 of the images are 3750×3750 JPEGs; inference is 2.8 s |
+| `--classify --limit 400` | **0.9 s** | the smoke test to reach for before a full run |
+| `go test -race -count=1 ./...` | **4.9 s** | 11 CLI end-to-end cases plus the config, image and split units |
 
 Budgets and every other measurement are in SPEC.md &sect;8. A `--split-data` re-run without `--force` costs
 5 ms&ndash;70 ms because the guards all run before anything is decoded &mdash; which is also where the config
@@ -110,69 +117,84 @@ guard of `--classify` lives.
 
 ## Status
 
-Milestones M0&ndash;M5 of `SPEC.md` &sect;10 are done: split, train and classify all run on the real data and
-all three timings are measured. `go test -race -count=1 ./...` is green over `mlp-gomlx`, `config`, `imagex`,
-`modelx`, `report` and `split`. What is left is M6 (robustness sweep, ablation table) and the stretch list.
+Milestones M0&ndash;M5 of `SPEC.md` &sect;10 are done, and the ablation table that M6 was going to write has
+been written: the questions the spec deliberately left open &mdash; does the test set prefer `relu` or
+`sigmoid`, flat learning rate or cosine &mdash; are answered by measurement in “What the ablations say”
+below. `go test -race -count=1 ./...` is green over `mlp-gomlx`, `config`, `imagex`, `modelx`, `report` and
+`split`.
 
-Classifying the held-out 40% &mdash; the number the whole project is about:
+Classifying the held-out 40% &mdash; the number the whole project is about, with the shipped config
+(`relu`, `lr_schedule: cosine`):
 
 ```console
 $ ./mlp --classify
-model:   output/model/best · checkpoint-n0000009-20261208-194644-step-00017784.json
+model:   output/model/best · checkpoint-n0000017-20261208-212841-step-00018468.json
 config:  config/network.yaml matches output/model (graph 15d9dcde)
 
-success rate: 13 399/14 568 = 91.98%
+success rate: 13 573/14 568 = 93.17%
 
 per class:
-  Fahrtrichtung links       2 013/2 428    82.9%
-  Fahrtrichtung rechts      2 148/2 428    88.5%
-  Stop                      2 209/2 428    91.0%
-  Vorfahrt gewähren         2 388/2 428    98.4%
-  Vorfahrt von rechts       2 274/2 428    93.7%
-  Vorfahrtsstraße           2 367/2 428    97.5%
+  Fahrtrichtung links       2 204/2 428    90.8%
+  Fahrtrichtung rechts      1 954/2 428    80.5%
+  Stop                      2 312/2 428    95.2%
+  Vorfahrt gewähren         2 303/2 428    94.9%
+  Vorfahrt von rechts       2 397/2 428    98.7%
+  Vorfahrtsstraße           2 403/2 428    99.0%
 
 per domain:
-  synthetic (bmp crops)    12 739/13 839    92.1%
-  real photos                 660/729    90.5%
+  synthetic (bmp crops)    12 914/13 839    93.3%
+  real photos                 659/729    90.4%
 
 skipped images: 0
-timing:  decode 23.2s · inference 2.8s · total 26.1s
+timing:  decode 24.3s · inference 2.8s · total 27.1s
 ```
 
-The confusion matrix underneath that block says where the 1 169 misses are, and it is one interesting
-failure and nothing else: **666 of them are `Fahrtrichtung links` ↔ `Fahrtrichtung rechts`** (400 + 266),
-i.e. mirrored arrows &mdash; and the confidence on those rows is near 0.52, so the network is not wrong with
-conviction, it is guessing. The second cluster is the octagon family: 319 mistakes are `Stop` →
-`Vorfahrt gewähren` (175) and `Vorfahrt von rechts` → `Vorfahrt gewähren` (144), and 400 images in total land
-on class 3. The photographs are *not* the weak spot (90.5% vs. 92.1%
-on the synthetic crops), which is the honest reason the headline number is printed next to the per-domain
-breakdown instead of on its own.
+The confusion matrix underneath that block says where the 995 misses are, and it is one interesting failure
+and nothing else: **691 of them are `Fahrtrichtung links` ↔ `Fahrtrichtung rechts`** (470 + 221), mirrored
+arrows &mdash; the median confidence on those rows is 0.544, so the network is not wrong with conviction, it
+is guessing. 663 of the 691 are *synthetic crops*: at 30&times;30 a centred, mirrored arrow really is
+ambiguous, and the photographs, where an arrow comes with its context, get the pair almost right (28 errors).
+The second cluster is the octagon family (297 mistakes, led by `Vorfahrt gew&auml;hren` → `Stop` 91 and
+`Stop` → `Vorfahrt von rechts` 69 &mdash; three eight-sided signs, two of which differ only by an inner ring).
+Photographs are now the weaker domain (90.4% vs. 93.3%), which is the honest reason the headline number is
+printed next to the per-domain breakdown instead of on its own.
+
+The `skipped images: 0` line above is the boring outcome, and it is a measured one rather than a promise:
+truncating a 16 MB JPEG to 4 KB and a BMP to 10 bytes inside `output/to-be-classified-data` makes
+`--classify` exit **0** anyway, log both files to `skipped-images.log` with `stage=decode, unexpected EOF`,
+and print `13 571/14 566` &mdash; the undecodable images leave the denominator instead of aborting a 26-second
+run. `grep -c ',false,' output/classify.log` is the mistake list, and the `confidence` column tells you which
+mistakes were coin flips.
 
 Training the real 21 846-image split:
 
 ```console
 $ ./mlp --train
 mlp 0.1.0-dev · GoMLX v0.28.48 · 1.27.4 linux/amd64 · git d430d30cdd 2026-12-08
-config: activation=relu hidden=[256,128] output=6 bias=true layer_norm=false dropout=0 · image=30x30x3/approx_bilinear/zeroToOne · lr=0.001 schedule=constant params=725126 classes=6 backend="Go Backend"
+config: activation=relu hidden=[256,128] output=6 bias=true layer_norm=false dropout=0 · image=30x30x3/approx_bilinear/zeroToOne · lr=0.001 schedule=cosine cycles=1 min=0 warmup=0 params=725126 classes=6 backend="Go Backend"
 labels: Fahrtrichtung links | Fahrtrichtung rechts | Stop | Vorfahrt gewähren | Vorfahrt von rechts | Vorfahrtsstraße
-epoch   1/60 · 342 steps · loss 1.4124 · train 0.4723 · eval 0.4109 · 4.2s · best
-epoch   2/60 · 342 steps · loss 0.9435 · train 0.6514 · eval 0.7121 · 4.2s · best
+epoch   1/60 · 342 steps · loss 1.3794 · train 0.4868 · eval 0.6193 · 4.3s · best
+epoch   2/60 · 342 steps · loss 0.9703 · train 0.6299 · eval 0.7311 · 4.3s · best
 …
-epoch  60/60 · 342 steps · loss 0.2780 · train 0.8682 · eval 0.6888 · 4.2s
+epoch  54/60 · 342 steps · loss 0.1481 · train 0.9363 · eval 0.9399 · 4.3s · best
+epoch  60/60 · 342 steps · loss 0.1318 · train 0.9457 · eval 0.9395 · 4.3s
 
 trained: 60 epochs · 342 steps/epoch · 21 846 images · 725126 params
-best:    epoch 52 · eval_acc 0.9203 · step 17784 · output/model/best
-final:   epoch 60 · eval_acc 0.6888 · output/model
-lr:      constant peak 0.001
-timing:  decode 30.0s · train 257.8s (4.30s/epoch) · total 287.8s
+best:    epoch 54 · eval_acc 0.9399 · step 18468 · output/model/best
+final:   epoch 60 · eval_acc 0.9395 · output/model
+lr:      cosine peak 0.001 · period 20520 steps
+timing:  decode 29.9s · train 264.6s (4.41s/epoch) · total 297.5s
 note:    train_acc/eval_acc are measured on the training images — training.validation_fraction
          is 0. The held-out number is ./mlp --classify on output/to-be-classified-data.
 ```
 
-Two things that transcript makes obvious, and both are why `--classify` will load
-`output/model/best/` rather than the newest checkpoint: with a flat `lr: 0.001` the **last** epoch is not
-the best epoch (0.9203 on epoch 52 vs. 0.6888 on epoch 60), and neither number is a test score &mdash;
-the held-out accuracy is what `--classify` computes over `output/to-be-classified-data`.
+Two things to read off that transcript. Neither number is a test score &mdash; the held-out accuracy is what
+`--classify` computes over `output/to-be-classified-data`, and the best epoch here is 0.9399 in-sample against
+93.17% held-out. And the last epoch is now within 0.04 points of the best one, which it was *not* before:
+with `lr_schedule: constant` the same network ended at 0.6888 after peaking at 0.9203, a 23-point collapse
+that only the `best/` checkpoint saves you from. `--classify` loads `best/` either way &mdash; that 0.04 is
+worth 35 images &mdash; but cosine is what turned “always take the best checkpoint” from a necessity into a
+habit.
 
 Every run also leaves the model directory self-describing, which is what lets `--classify` prove a
 checkpoint and the live config belong together (&sect;5.3):
@@ -182,12 +204,46 @@ $ ls output/model
 best/  checkpoint-…-step-00019836.bin  checkpoint-…-step-00019836.json  …  checkpoint-latest.txt
 classes.txt  config.sha256  network.yaml  preprocess.txt
 $ cat output/model/checkpoint-latest.txt
-best 17784 0.920306 best
-final 20520 0.688822 model
+best 18468 0.939897 best
+final 20520 0.939485 model
 params 725126
 epochs 60
 samples 21846
 ```
+
+### What the ablations say
+
+Five complete train+classify runs on the real data, one YAML key apart each, each into its own
+`--model-dir` so nothing clobbers anything:
+
+| Activation | Learning rate / schedule | Held-out | Note |
+| --- | --- | --- | --- |
+| `relu` | 0.001, `constant` | 91.98% | last epoch 23 points below the best one |
+| `relu` | 0.001, `cosine` | **94.36% / 93.17%** | two runs of the same YAML; the shipped default |
+| `sigmoid` | 0.001, `constant` | 91.77% | level with `relu`, within noise |
+| `sigmoid` | 0.005, `cosine` | 16.67% | chance, from step 342 on &mdash; the network is dead |
+| `sigmoid` | 0.01, `constant` | 16.67% | same |
+
+Three conclusions that are worth knowing before editing `config/network.yaml`:
+
+* **The schedule is worth more than the activation.** One cosine decay over the same 60 epochs buys
+  1.2&ndash;2.4 points &mdash; more than the difference between `relu` and `sigmoid`, and more than the
+  run-to-run noise. That is why `lr_schedule: cosine` ships now.
+* **`sigmoid` is not a worse function here, it is a narrower one.** At 0.001 it keeps pace with `relu` to
+  within 30 images of 14 568; at 0.005 every pre-activation is in saturation and the loss never leaves
+  ln(6) = 1.79. The textbook reflex &mdash; “it saturates, raise the learning rate” &mdash; is exactly
+  backwards on this data, so the config comment and the runtime warning now say which way to turn it.
+* **One number is not a verdict.** `sigmoid` matched `relu`&rsquo;s total while spending its errors
+  differently: 722 of them were `Fahrtrichtung rechts` read as `links`, a left-bias `relu` does not have.
+  That is the concrete reason `--classify` prints per-class accuracy and a confusion matrix next to the
+  headline rather than underneath it.
+
+And the caveat that makes all of this interpretable: the pure-Go backend is **not bitwise reproducible**.
+Two runs of one YAML with one seed came out 94.36% and 93.17%. `training.seed` fixes the initialisation and
+the shuffling, not the order in which a multithreaded float32 reduction adds up &mdash; the Go backend picks
+its worker counts from a timed hardware probe cached in `~/.cache/gomlx/compute/hw_probe_v1.json`
+(`GOMLX_BACKEND="go:no_probe"` skips the probing). Anything under about a point is a tie, and the tables
+above are read that way.
 
 ### Splitting, unchanged
 

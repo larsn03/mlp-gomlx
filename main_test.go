@@ -807,8 +807,9 @@ func TestClassifyConfigGuard(t *testing.T) {
 	outDir := filepath.Join(dir, "output")
 
 	// 1. A knob that only changes training must not stop --classify: the weights are still the graph the
-	//    live config describes (§5.3).
-	retrainOnly := strings.Replace(trainCfgYAML, "  learning_rate: 0.05", "  learning_rate: 0.2", 1)
+	//    live config describes (§5.3). The schedule belongs to that group — shipping lr_schedule: cosine
+	//    must not brick the checkpoints made before it (§12 decision 21).
+	retrainOnly := strings.Replace(trainCfgYAML, "  learning_rate: 0.05", "  learning_rate: 0.2\n  lr_schedule: cosine", 1)
 	retrainOnly = strings.Replace(retrainOnly, "  epochs: 12", "  epochs: 40", 1)
 	writeCfg(t, dir, retrainOnly)
 	if code, stdout, stderr := captureStd(t, func() int {
