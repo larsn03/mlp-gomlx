@@ -166,6 +166,11 @@ and print `13 571/14 566` &mdash; the undecodable images leave the denominator i
 run. `grep -c ',false,' output/classify.log` is the mistake list, and the `confidence` column tells you which
 mistakes were coin flips.
 
+The dataset is nothing but 24-bit BMPs and baseline JPEGs, so the decoders are tested against what it does
+*not* hold: `imagex/formats_test.go` hand-builds an 8-bit indexed BMP, a 1&times;1, a 200&times;3 strip and a
+PNG and runs them through the shipped preprocessing &mdash; all land on 2 700 sane features, in RGB and in
+luma mode, and the 8-bit file matches its 24-bit twin feature for feature.
+
 Training the real 21 846-image split:
 
 ```console
