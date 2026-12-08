@@ -27,10 +27,15 @@ image:
 
 training:
   seed: 42
-  epochs: 60
+  epochs: 60                    # fixed budget (≈ 4.2 min end-to-end); deliberately no wall-clock cap
   batch_size: 64
   optimizer: adam             # adam | sgd
-  learning_rate: 0.001
+  learning_rate: 0.001          # the only learning rate there is: flat when lr_schedule: constant,
+                                # and the peak of the curve for the cosine schedules
+  lr_schedule: constant         # constant | cosine | cosine_warmup — training only, never affects --classify
+  lr_cycles: 1                  # cosine*: decay cycles over the whole run (1 = a single cosine decay)
+  lr_min: 0.0                   # cosine*: floor the decay approaches (0 = all the way down)
+  lr_warmup_steps: 0            # cosine_warmup*: linear ramp 0 -> learning_rate over this many steps
   eval_every_epochs: 1
   validation_fraction: 0.0
 

@@ -25,6 +25,10 @@ Results are logged in `output/`:
 * `output/classify.log` &mdash; one line per image: what it *should* have been and what it *was* classified as
 * `output/evaluation.txt` &mdash; success rate, per-class and per-domain accuracy, confusion matrix
 * `output/train.log` &mdash; per-epoch loss/accuracy history
+* `output/decode-report.txt` + `output/undecodable.csv` &mdash; `--split-data` decodes every one of the
+  36 414 images first to prove the tree is readable (today: 0 undecodable)
+* `output/skipped-images.log` &mdash; images `--classify` could not decode; they are excluded from the
+  success rate and never abort a run
 
 ## Tuning the network
 
@@ -61,6 +65,31 @@ wrong function. To score an existing checkpoint with the settings it was trained
 ```
 
 Images are always normalised to 30&times;30 (`image.width` / `image.height` / `image.channels`).
+
+### The learning rate is YAML too
+
+`relu` and `sigmoid` do not want the same learning rate, so the schedule is config rather than code &mdash;
+otherwise one of the two activations loses for the wrong reason:
+
+```yaml
+training:
+  learning_rate: 0.001      # flat value with lr_schedule: constant, and the peak for the cosine variants
+  lr_schedule: constant     # constant | cosine | cosine_warmup
+  lr_cycles: 1              # cosine*: a single cosine decay over the whole run
+  lr_min: 0.0               # cosine*: where the decay bottoms out
+  lr_warmup_steps: 0        # cosine_warmup*: linear ramp up to learning_rate
+```
+
+With the default `lr_schedule: constant` that one `learning_rate` is what every step uses, first to last;
+there is no other learning rate anywhere in the program. The schedule only affects training (GoMLX
+documents no effect on evaluation or inference), so changing it never invalidates a checkpoint, and
+`--train` prints the resolved policy (`lr=0.001 schedule=constant`).
+
+### Timing (measured on this machine)
+
+The decode-everything pass in `--split-data` takes 49 s with 8 workers; training the default `[256, 128]`
+for 60 epochs about 4 minutes (3.1 s/epoch); classifying the 14 568 held-out images about 20 s, most of it
+JPEG decoding of the 696 photos. Numbers and targets are in SPEC.md §8.
 
 ## Status
 

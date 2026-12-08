@@ -24,7 +24,9 @@ shape is driven by a **YAML file containing a list of numbers** (one entry per h
 The output layer is **6 neurons** (6 sign classes).
 
 Non-goals for v1: convolutional networks, data augmentation, GPU setup work (backend is pluggable via
-`GOMLX_BACKEND`), and any dependency beyond GoMLX + an image codec/resizer.
+`GOMLX_BACKEND`), any dependency beyond GoMLX + an image codec/resizer, and any input mode for images
+outside `assets/images/` — there are none: every picture that will ever be classified lives under
+`assets/images/`, so the ground truth always comes from the top-level folder name.
 
 ---
 
@@ -53,6 +55,12 @@ assets/images/
 
 * All class folder names are UTF-8 **NFC**, no sub-`/` nesting is meaningful, file names repeat across
   variant folders (`X-10Y-20.bmp` exists in many places) → **relative paths, never base names, are the identity of a sample**.
+* **Verified by decoding the whole input tree** (throwaway walker, 12 workers, 24 cores, 2026-12-08):
+  **36 414 / 36 414 files decode and resize cleanly — 0 corrupt, 0 unreadable**, in 42.5 s (857 images/s).
+  Only two extensions exist (`.bmp` 34 680, `.jpg` 1 734 — exactly 5 780 + 289 per class), there are no
+  stray non-image files, and the photo JPEGs all carry EXIF orientation `1` (sampled 400), so no rotation
+  handling is needed. `--split-data` re-runs that pass (§3.2) to keep the guarantee current if the data
+  ever changes.
 * Label index = class name sorted byte-wise (deterministic, stable, written to `output/classes.txt`):
 
   | idx | class |
@@ -99,6 +107,8 @@ assets/images/
 
 ```
 output/
+├── decode-report.txt               # per class/extension: found / decoded ok / undecodable + timing (§3.2)
+├── undecodable.csv                 # images in assets/images that no decoder could read (empty today)
 ├── classes.txt                      # one class name per line, index == line number
 ├── split-manifest.csv               # every source file: relpath, class, domain, split
 ├── split-report.txt                 # counts per class/domain that ended up in each split
@@ -114,25 +124,38 @@ output/
 │   └── preprocess.txt               # e.g. "30x30x3/approx_bilinear/zeroToOne"
 ├── train.log                        # per-epoch loss/accuracy history (JSON lines)
 ├── classify.log                     # ← the requested log: expected vs. predicted per image
+├── skipped-images.log               # every image --classify could not decode: path + error (§3.4)
 └── evaluation.txt                   # human-readable summary: success rate, per-class, confusion matrix
 ```
 
 ### 3.2 `--split-data`
 
 1. Walk `assets/images/<Class>/**` recursively; accept `.bmp .jpg .jpeg .png`; anything else → warning.
-2. Assign the label from the top-level class folder; assign `domain = photo` if the extension is
+2. **Decode-everything validation pass:** before anything is copied, open *every* file found (all
+   36 414 of them, not only the ones that end up in a split) with the same decoder + resize pipeline that
+   `--train`/`--classify` will use, with `inference.workers` goroutines. Measured on this dataset:
+   **42.5 s with 12 workers / 48.7 s with 8 / 76.4 s with 4**, and today **0 failures**. Write
+   `output/decode-report.txt` (per class and per extension: found / decoded ok / undecodable, plus the
+   wall time) and `output/undecodable.csv` (`relpath, class, extension, error` — one line per bad file,
+   no lines when the tree is healthy). A file that fails to decode is **excluded from both splits** and the
+   copy counts drop accordingly, so no later command ever trips over it; the exit code stays 0 as long as
+   every class still has training and test images, otherwise it is an error (exit 1).
+3. Assign the label from the top-level class folder; assign `domain = photo` if the extension is
    `.jpg/.jpeg/.png` **and** the parent folder is `3500`, else `domain = synthetic` (cheap proxy: the
    extension alone is sufficient for this dataset, but the check is explicit so it survives data refreshes).
-3. Deterministic **class-stratified** split with `split.seed`: shuffle each class' file list with a
+4. Deterministic **class-stratified** split with `split.seed`: shuffle each class' file list with a
    seeded PRNG, take the first `round(n * train_fraction)` (0.6) as training, the rest as
    to-be-classified. With 6 069 per class → **3 641 train + 2 428 test per class**
    (21 846 train / 14 568 test). Guarantees both splits contain all 6 classes and, per class, the same
    proportion of the two domains (the shuffle is over the class' whole list, so domains mix naturally).
-4. **Copy** (never move) files with their relative sub-path preserved, `0644`, source tree untouched.
-5. Write `classes.txt`, `split-manifest.csv`, `split-report.txt`.
-6. Idempotency: if `output/training-data` or `output/to-be-classified-data` is non-empty → stop with a
-   clear message unless `--force` (with `--force` both trees are removed first). `--dry-run` only prints the plan.
-7. Alternative strategies selectable via `split.strategy` (documented, not required for v1 acceptance):
+   These exact numbers hold because step 2 currently finds 0 undecodable files.
+5. **Copy** (never move) files with their relative sub-path preserved, `0644`, source tree untouched.
+6. Write `classes.txt`, `split-manifest.csv`, `split-report.txt` — the report quotes the decode pass
+   headline, e.g. `decoded 36414/36414 ok · 0 undecodable · 48.7s with 8 workers`.
+7. Idempotency: if `output/training-data` or `output/to-be-classified-data` is non-empty → stop with a
+   clear message unless `--force` (with `--force` both trees are removed first). `--dry-run` prints the
+   plan (including the decode-pass result) and copies nothing.
+8. Alternative strategies selectable via `split.strategy` (documented, not required for v1 acceptance):
    `class-stratified` (default) · `domain-holdout` (train only on `synthetic`, test only on real photos).
 
 > **Honesty note that belongs in the report:** the `80x60*` folders contain near-duplicates that differ
@@ -167,7 +190,11 @@ output/
    checkpoint named by `checkpoint-latest.txt`, and build a read-only inference `Exec`.
 3. Stream the to-be-classified images through the same normalisation pipeline (§4) in batches of
    `inference.batch_size` (default 128) — decode workers in parallel (§8), arg-max over the 6 logits,
-   softmax for confidence.
+   softmax for confidence. An image that cannot be decoded **never aborts the run**: it is appended to
+   `output/skipped-images.log` (`relpath, domain, stage, error`), counted in a `skipped:` line, and left
+   out of the success-rate denominator. Because `--split-data` already decoded the whole tree (§3.2) the
+   list is empty in practice; a non-empty list here means the data changed after the split — the log line
+   says so. `--limit N` stops after N images (smoke tests) and is reported as `limit: N`.
 4. Write `output/classify.log` — one line per image, CSV, in stable (class, path) order:
 
    ```
@@ -179,13 +206,14 @@ output/
 
    ```
    config: activation=sigmoid hidden=[256,128] image=30x30x3/approx_bilinear/zeroToOne  ✓ matches output/model
-   classified 14568 images in 78.6s
+   classified 14568 images in 21.4s
    SUCCESS RATE: 95.26% (13877/14568)
    by domain:  synthetic  97.82% (13570/13872)   photo  44.11% (307/696)
    by class:   Stop 99.1% | Vorfahrt gewähren 88.4% | ...
    confusion matrix (rows = expected, cols = predicted) …
    worst 10 confusions: (Vorfahrt von rechts → Vorfahrt gewähren) 214×
    mislabelled images: 691 (see classify.log, column correct=false)
+   skipped: 0 undecodable (see skipped-images.log)
    ```
 6. Exit code 0 even if the success rate is low; `1` if the model or data is missing (or the config guard
    fired without `--force`).
@@ -222,6 +250,8 @@ Memory: the full training set is `21 846 × 2700 × 4 B ≈ 236 MB` (host) — l
 `config/network.yaml` (shipped, the only file the user edits before training):
 
 ```yaml
+schema_version: 1               # config format version; loader refuses anything else
+
 # The MLP: one entry per hidden layer, value = neurons in that layer.
 architecture:
   hidden_layers: [256, 128]     # [] is legal → logistic regression (input → output only)
@@ -241,10 +271,15 @@ image:
 
 training:
   seed: 42
-  epochs: 60
+  epochs: 60                    # fixed budget, no wall-clock cap: ≈ 4.2 min end-to-end on this machine (§8)
   batch_size: 64
   optimizer: adam               # adam | sgd
-  learning_rate: 0.001
+  learning_rate: 0.001          # THE learning rate: used as a flat value when lr_schedule: constant,
+                                # and as the peak of the curve for the cosine schedules (§5.4)
+  lr_schedule: constant         # constant | cosine | cosine_warmup — all in the YAML, no code change
+  lr_cycles: 1                  # cosine*: restart cycles spread over the whole training run
+  lr_min: 0.0                   # cosine*: floor the decay approaches (0 = all the way down)
+  lr_warmup_steps: 0            # cosine_warmup*: linear ramp 0 → learning_rate over this many steps
   eval_every_epochs: 1
   validation_fraction: 0.0      # >0 carves a val slice out of training-data (0 = user spec: no val set)
 
@@ -275,6 +310,10 @@ Validation rules (config loader fails fast with the file, key, and expected type
 * `activation`: one of the names in §5.1 (compared case-insensitively); anything else → error that lists
   the valid names, never a silent fall-back to `relu`.
 * `epochs 1…10_000`, `batch_size 1…2048`, `learning_rate (0, 1)`, `dropout 0…0.9`.
+* `lr_schedule ∈ {constant, cosine, cosine_warmup}`; `lr_cycles 1…64`; `0 ≤ lr_min < learning_rate`;
+  `lr_warmup_steps 0…100_000` and only honoured by `cosine_warmup` (warned, not fatal, if set otherwise).
+  With `constant` the single `learning_rate` is the value from step 0 to the last step — no other lr knob
+  exists in that mode (§5.4).
 * Unknown keys → warning (typos in a hand-edited file are the most common failure mode);
   `--config` file missing → error, unless `--defaults-ok`.
 
@@ -405,6 +444,41 @@ must fail with a message that names `architecture.activation`, and
 training run. Then retrain with `sigmoid` and classify normally: both functions must work end-to-end
 without touching Go code.
 
+### 5.4 Learning-rate schedule — every number stays in the YAML
+
+`relu` and `sigmoid` do not want the same learning rate (sigmoid saturates, §5.1), so a fair comparison
+needs the schedule to be a config value too. GoMLX `v0.28.47` ships
+`ml/train/optimizer/cosineschedule`, which is driven by **store/scope params**, i.e. values our config
+loader can set from YAML. The mapping is one-to-one and has no other hidden state:
+
+| YAML | GoMLX (`v0.28.47`, verified in `schedules.go`) |
+| --- | --- |
+| `learning_rate` | `store.SetParam(optimizer.ParamLearningRate, lr)` — peak / flat value |
+| `lr_schedule: constant` | nothing else is set and `cosineschedule` is **not** called at all → flat lr, zero extra variables, exactly today's behaviour |
+| `lr_schedule: cosine` | + `store.SetParam(cosineschedule.ParamCycles, lr_cycles)`, `store.SetParam(cosineschedule.ParamMinLearningRate, lr_min)` and `cosineschedule.New(scope, inputs[0].Graph(), dtypes.Float32).FromScope().Done()` at the start of the **training** graph |
+| `lr_schedule: cosine_warmup` | the above + `store.SetParam(cosineschedule.ParamWarmUpSteps, lr_warmup_steps)` |
+
+Facts and consequences (all from the GoMLX source/doc comments of that package):
+
+* The parameter names are `cosine_schedule_cycles`, `cosine_schedule_steps` (mutually exclusive — the
+  implementation uses *cycles*, so a single cosine decay over the whole run is `lr_cycles: 1`),
+  `cosine_schedule_warmup_steps`, `cosine_schedule_min_learning_rate`; **0 means disabled**. They are read
+  through the scope chain (`model.GetParamOr(scope, …)`), which falls back to the store, so setting them on
+  the store from the config loader is enough. `store.GetParam(name)` is used to echo the resolved values.
+* Documented behaviour: *"This only affects training; there is no effect during inference or evaluation."*
+  Therefore the schedule is **not** part of the §5.3 graph fingerprint — changing it cannot make a
+  checkpoint and a config incompatible, it just means "retrain to see the effect". This is deliberate:
+  the guard must stay about the things that genuinely break classification (activation, layers, inputs).
+* The schedule does create variables (`optimizer/cosine_schedule/step` and a learning-rate variable, see
+  `schedules_test.go`). Those land in the checkpoint like the Adam moments; §7 already measured that a
+  fresh store that lacks some checkpoint variables loads fine (the prototype's inference process had no
+  optimizer at all and still loaded a checkpoint that carried Adam's two moment tensors).
+* `--train` prints the resolved policy on its first line, next to the activation:
+  `lr=0.001 schedule=cosine cycles=1 min=0 warmup=0`.
+* Recommended pairing when comparing activations (§5.1): `relu` with `lr_schedule: constant` /
+  `learning_rate: 0.001`, and `sigmoid` with `learning_rate: 0.01` — and, if the flat run underperforms,
+  `lr_schedule: cosine`. Both variants stay a YAML edit + retrain.
+
 ---
 
 ## 6. Training recipe (all calls verified against GoMLX v0.28.47)
@@ -422,6 +496,8 @@ import (
     "github.com/gomlx/gomlx/ml/train/loss"
     "github.com/gomlx/gomlx/ml/train/metric"
     "github.com/gomlx/gomlx/ml/train/optimizer"
+    "github.com/gomlx/gomlx/ml/train/optimizer/cosineschedule"
+    "github.com/gomlx/gomlx/core/dtypes"
 )
 
 compute.DefaultConfig = "go"                    // overridable with $GOMLX_BACKEND=go|xla|cuda
@@ -430,11 +506,28 @@ backend := compute.MustNew()
 store := model.NewStore()
 _ = store.SetRNGStateFromSeed(cfg.Training.Seed) // reproducible weight init (philox)
 
+// The single YAML learning rate goes in as a store param — Adam reads it by default, and so does the
+// cosine schedule when lr_schedule is cosine*. Do NOT also call Adam().LearningRate(): it overrides the
+// param (gotcha 6 below).
+store.SetParam(optimizer.ParamLearningRate, cfg.Training.LearningRate)      // "learning_rate"
+if cfg.Training.LRSSchedule != "constant" {
+    store.SetParam(cosineschedule.ParamCycles, cfg.Training.LRCycles)        // "cosine_schedule_cycles"
+    store.SetParam(cosineschedule.ParamMinLearningRate, cfg.Training.LRMin)  // "cosine_schedule_min_learning_rate"
+    if cfg.Training.LRSSchedule == "cosine_warmup" {
+        store.SetParam(cosineschedule.ParamWarmUpSteps, cfg.Training.LRWarmUpSteps)
+    }
+}
+
 // One YAML string selects the activation of every hidden layer (see §5.1); "relu" is the default.
 act := activation.FromName(strings.ToLower(cfg.Architecture.Activation))  // e.g. "relu" → activation.TypeRelu
 
 modelFn := func(scope *model.Scope, spec any, inputs []*graph.Node) (predictions []*graph.Node) {
-    scope = scope.In("model")                    // ⚠ call In("model") exactly ONCE per build
+    g := inputs[0].Graph()                                    // Node.Graph(); the graph the trainer just built
+    if cfg.Training.LRSSchedule != "constant" && scope.Store().IsTraining(g) {
+        // Training graph only: anneals the learning rate; no effect on eval or inference (§5.4).
+        cosineschedule.New(scope, g, dtypes.Float32).FromScope().Done()
+    }
+    scope = scope.In("model")                                 // ⚠ call In("model") exactly ONCE per build
     x := inputs[0]
     for ii, units := range cfg.Architecture.HiddenLayers {
         x = layers.NewDense(scope.In(fmt.Sprintf("hidden_%d", ii)), x, units).
@@ -452,7 +545,7 @@ ds.BatchSize(cfg.Training.BatchSize, true).Shuffle()
 
 trainer := train.NewTrainer(backend, store, modelFn,
     loss.SparseCategoricalCrossEntropyLogits,
-    optimizer.Adam().LearningRate(cfg.Training.LearningRate).Done(),
+    optimizer.Adam().Done(),                        // lr comes from the "learning_rate" store param (gotcha 6)
     []metric.Interface{metric.NewMovingAverageSparseCategoricalAccuracy("train_accuracy", "train_acc", 0.02)},
     []metric.Interface{metric.NewSparseCategoricalAccuracy("accuracy", "acc")})
 
@@ -477,6 +570,21 @@ Verified API gotchas (each one cost a panic in the prototype, so they are part o
 4. Sparse labels must be **integer** tensors of shape `[batch, 1]`, i.e. `[][]int64{{2},{0},…}`.
 5. `trainer.Eval(ds)` returns `[]*tensors.Tensor` — index 0 is the mean loss, the rest are the eval
    metrics in registration order; read them with `ToLocal()` + `ValueSafe()`.
+6. `optimizer.Adam().LearningRate(v)` **overrides** the `learning_rate` store param, while
+   `cosineschedule.FromScope()` reads that param (`optimizer.ParamLearningRate`; default 0.001 when unset).
+   So the code sets the param from YAML once and never passes the value to Adam — one source for the flat
+   and for the annealed case alike. Verified in `optimizer/adam.go` doc comments and in
+   `optimizer/cosineschedule/schedules_test.go`, which sets only `store.SetParam(optimizer.ParamLearningRate, …)`.
+7. `scope.Store().IsTraining(g)` (`ml/model/store.go`) is how the model fn tells a training graph from an
+   eval or inference graph — the only reliable discriminator, since the `spec any` argument is the *batch*
+   spec and is identical for train and eval builds.
+8. The schedule params are **typed and strictly checked**: `FromScope()` reads them with
+   `model.GetParamOr[int]` / `[float64]`, and on a type mismatch that helper does *not* fall back to the
+   default — it calls `MustGetParam[T]`, which panics (`ml/model/scope.go`). So `lr_cycles` /
+   `lr_warmup_steps` must arrive at the store as Go `int` and `learning_rate` / `lr_min` as `float64`:
+   declare those config fields with exactly those types (yaml.v3 honours the field type) and never convert
+   at the call site. Likewise `PeriodSteps` and `NumCycles` are mutually exclusive — the YAML exposes only
+   `lr_cycles`, and `0` means "disabled", so `constant` must not set them at all.
 
 Reproducibility: data order is fixed by `split.seed`/`training.seed`, weight init by
 `SetRNGStateFromSeed`. Small run-to-run jitter is acceptable and must be mentioned in `README.md`
@@ -535,17 +643,24 @@ custom logic.
 | 1 epoch, `[512,256,128]`, batch 64 | 7.3 s |
 | 1 epoch, `[1024,512]`, batch 128 | 12.0 s |
 | eval pass over 21 848 examples | 0.89 s |
-| full classify (14 568 images = 13 872 crops + 696 photos, 8 workers) | ≈ **1–2 min**, most of it the 696 large JPEGs |
+| **decode-everything pass over all 36 414 images (`--split-data` step 2), 12 workers** | **42.5 s** (857 images/s), **0 failures** |
+| same pass, **8 workers** (`inference.workers` default) | **48.7 s** (747 images/s) |
+| same pass, 4 workers | 76.4 s (476 images/s) — the knee is around 8 workers, so going higher is pointless |
+| full classify (14 568 images = 13 872 crops + 696 photos, 8 workers) | ≈ **20 s** (48.7 s × 14 568/36 414 for decode, + ~0.6 s of inference) |
 
-Budget / acceptance targets:
+Budget / acceptance targets (all derived from the measurements above, 24-core machine):
 
-* `--split-data` ≤ 90 s (36 414 file copies, 21 846 + 14 568; I/O bound).
-* `--train` with the default `[256,128]`, 60 epochs ≤ **8 min** (60 × 3.1 s + 2 × decode).
-* `--classify` ≤ **3 min**, of which ≥ 70 % is JPEG decode → parallel decoders (`workers: 8`) are
-  mandatory, single-threaded decode is not acceptable UX.
+* `--split-data` ≤ **3 min** with `inference.workers: 8`: ≈ 49 s for the decode-everything pass + 36 414
+  file copies (I/O bound). Single-threaded decode would push this to ~6.5 min → parallel decode is required.
+* `--train` with the default `[256,128]` and 60 epochs ≤ **6 min**, expected ≈ **4.2 min**
+  (≈ 29 s to load 21 846 images + 60 × 3.1 s of training + 60 × 0.9 s of eval). `epochs: 60` is the fixed
+  budget — there is deliberately **no wall-clock cap**, so a run is fully described by its config.
+* `--classify` ≤ **60 s**, expected ≈ **20 s**, dominated by JPEG decode of the 696 photos; with
+  `workers: 8` that is 4× faster than 4 workers.
 * Optional `cache:` step (v1.1): `--split-data` additionally writes `output/.cache/<split>.bin`
   (`tensors.Save`/`tensors.Load`) with the normalised tensors, so `--train`/`--classify` skip decoding
-  entirely (→ train start < 5 s, classify < 20 s). Cache key = preprocessing fingerprint + split manifest hash.
+  entirely (→ train start < 5 s, classify < 3 s — the 20 s classify figure is *already* good enough for v1).
+  Cache key = preprocessing fingerprint + split manifest hash.
 
 ---
 
@@ -592,12 +707,12 @@ gopkg.in/yaml.v3    v3.0.1              // already a transitive GoMLX dependency
 | # | Deliverable | Acceptance check |
 | --- | --- | --- |
 | **M0** | Repo hygiene: `SPEC.md`, `README.md`, `.gitignore`, `config/network.yaml`, `go.mod` pinned | `git ls-files` shows no `assets/` or `output/` entries |
-| **M1** | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error; **table test: every activation name in §5.1 maps to the exact `activation.Type*` constant and an unknown name returns an error instead of panicking; `GraphFingerprint` changes exactly when a §5.3 guarded key changes (and not when `training.epochs` does)** |
+| **M1** | `config` package + deps (`go get`, `go mod tidy`) | `go vet ./... && go test ./config` passes; a typo'd key produces an actionable error; **table test: every activation name in §5.1 maps to the exact `activation.Type*` constant and an unknown name returns an error instead of panicking; `lr_schedule` accepts exactly `constant|cosine|cosine_warmup` and rejects `lr_min ≥ learning_rate`; `GraphFingerprint` changes exactly when a §5.3 guarded key changes (and not when `training.epochs` or `training.lr_schedule` does)** |
 | **M2** | `imagex` + unit tests (BMP 80×60 → 2700 floats in [0,1]; JPEG → same; gray/black/white known values) | `go test ./imagex` deterministic; measured ≥ 4 000 images/s |
-| **M3** | `./mlp --split-data` | 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses |
-| **M4** | `./mlp --train` | trains ≥ 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `checkpoint-latest.txt` + `network.yaml` + `config.sha256` + `classes.txt` present, first stdout line names activation/layers/image settings, wall time ≤ 8 min |
-| **M5** | `./mlp --classify` | `classify.log` has exactly 14 568 rows; stdout prints the `config: … ✓ matches output/model` line, then `SUCCESS RATE: xx.xx%` + per-domain/per-class breakdown + confusion matrix; `evaluation.txt` written; reruns are deterministic (same file, same rate) |
-| **M6** | Robustness & polish + the config guard | `--help`, missing-model error message, unreadable-image warning (never abort), `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty; **train → edit `activation: relu → sigmoid` in the YAML → `--classify` must exit 1 naming `architecture.activation`, and `--classify --config output/model/network.yaml` must succeed with the original success rate; then retrain with `sigmoid` and classify normally — both functions must be trainable end-to-end without touching Go code** |
+| **M3** | `./mlp --split-data` | decode-everything pass reports `36414/36414 ok · 0 undecodable` in `output/decode-report.txt` with an empty `output/undecodable.csv`; 36 414 inputs → 21 846 + 14 568 files, every class 3 641/2 428, `assets/` byte-identical (`git status` clean, `sha256sum` spot check), manifest + report written, re-run without `--force` refuses, wall time ≤ 3 min |
+| **M4** | `./mlp --train` | trains 60 epochs, `train.log` has one line/epoch with rising accuracy ≥ 0.9 on the training set, checkpoint files + `checkpoint-latest.txt` + `network.yaml` + `config.sha256` + `classes.txt` present, first stdout line names activation/layers/image settings **and the resolved lr policy (`lr=… schedule=…`)**, wall time ≤ 6 min |
+| **M5** | `./mlp --classify` | `classify.log` has exactly 14 568 rows; stdout prints the `config: … ✓ matches output/model` line, then `SUCCESS RATE: xx.xx%` + per-domain/per-class breakdown + confusion matrix + `skipped: 0 undecodable`; `evaluation.txt` and (empty) `skipped-images.log` written; wall time ≤ 60 s; reruns are deterministic (same file, same rate) |
+| **M6** | Robustness & polish + the config guard | `--help`, missing-model error message, **a deliberately truncated JPEG is skipped, warned about, listed in `skipped-images.log`, and excluded from the success rate without aborting**, `README.md` quickstart, timings in `README.md`; `go vet`, `gofmt -l` empty; **train → edit `activation: relu → sigmoid` in the YAML → `--classify` must exit 1 naming `architecture.activation`, and `--classify --config output/model/network.yaml` must succeed with the original success rate; then retrain with `sigmoid` and classify normally — both functions must be trainable end-to-end without touching Go code; one 3-epoch smoke run with `lr_schedule: cosine` and one with `cosine_warmup` must train without error and report the schedule on stdout** |
 | **M7** (stretch) | `--export-json`/`--import-json`, tensor cache, `domain-holdout` split, `layer_norm`/`dropout` ablations | JSON round-trip: `--import-json` + `--classify` reproduces the same success rate bit-for-bit |
 
 Test strategy: unit tests for `config`, `imagex`, `split` (pure, fast, no GoMLX); one `modelx`
@@ -612,7 +727,7 @@ that single test guards §6's five API gotchas and §7's reload path.
 | Risk | Mitigation |
 | --- | --- |
 | Real-photo JPEGs (~696 in the test set) drag the headline number down and can be misread as a bug | classify reports **per-domain** rates; `--train` prints the domain mix of the training set |
-| JPEG decode is the bottleneck (140 ms/image) | parallel decoders (8), and the optional `.cache` tensors (M7) |
+| JPEG decode is the bottleneck (140 ms/image) | parallel decoders (8): the full 36 414-image decode pass takes 48.7 s at 8 workers vs. 76.4 s at 4 — but the gain stops there (§8), so `inference.workers` above 8 is documented as pointless on this machine; optional `.cache` tensors (M7) remove decode entirely |
 | Train/test leakage from near-duplicate synthetic variants | documented in §3.2, reported per domain; `split.strategy: domain-holdout` available for an honest number |
 | MLP on 2 700 raw pixels may under-fit the subtle class 3 vs 4 difference | confusion matrix + worst-pairs report makes it visible; the YAML makes `hidden_layers: [512,256,128]` a one-line experiment; `layer_norm`/`dropout` already in the config surface |
 | **`activation` (or `normalize`/`resample`) edited after training → `--classify` scores the wrong graph, silently**: the shapes match, so GoMLX loads the weights happily and the accuracy just collapses | §5.3: `--classify` recomputes `GraphFingerprint` from the live config and compares it with `output/model/config.sha256`; on a difference it exits 1 naming the keys and offering `--config output/model/network.yaml` (the copy written by `--train`); `none`/`swiglu` also warn (linear collapse / 2× width) |
@@ -624,7 +739,7 @@ that single test guards §6's five API gotchas and §7's reload path.
 
 ---
 
-## 12. Open questions (answers assumed, correct them if wrong)
+## 12. Decisions & assumptions (settled with the user on 2026-12-08)
 
 1. **Input channels** — using RGB (2 700 features) because colour separates these six signs; `channels: 1` available.
 2. **Aspect ratio** — 80×60 and 3 750×3 750 are both *stretched* to 30×30 (that is what "always
@@ -638,3 +753,38 @@ that single test guards §6's five API gotchas and §7's reload path.
 7. **Activation function** — `relu` and `sigmoid` are both first-class and are selected by one value in
    `config/network.yaml`; no CLI flags for architecture knobs, because the very same YAML must be in force
    when classifying new images (the checkpoint stores tensors only, not the activation — §5.3).
+8. **No images outside `assets/images/`** — the user confirmed there will be no additional or unlabelled
+   input, so there is no `--input` mode and no "unknown ground truth" path: the label always comes from the
+   top-level folder name. A file with another extension inside the tree is skipped with a warning (§3.2 step 1).
+9. **Learning-rate schedule is a YAML knob too** (`training.lr_schedule` plus `lr_cycles` / `lr_min` /
+   `lr_warmup_steps`, §5.4): `relu` and `sigmoid` want different learning rates, and a flat lr tuned for one
+   would mis-rank the other. With `lr_schedule: constant` the single `training.learning_rate` is the value
+   used from step 0 to the last step — **every** learning-rate number in the program comes from this YAML, in
+   every mode, and there is no other place to set it.
+10. **Fixed training budget** — `epochs: 60` (§8: ≈ 4.2 min expected) and deliberately *no* wall-clock cap,
+    so a run is fully described by its config and is reproducible.
+11. **Nothing under `output/` is committed** — a fresh clone produces its own model by running the three
+    commands; the ~33 MB checkpoint is a machine-generated artifact that is mostly Adam state, not source.
+12. **A bad image never aborts a run** — `--split-data` decodes *all* 36 414 files up front and records the
+    outcome (`decode-report.txt`, `undecodable.csv`; 0 failures today, §3.2), and `--classify` logs each
+    decode failure to `skipped-images.log` and leaves it out of the denominator (`skipped: N`).
+13. **The headline success rate stays the mixed 60/40 number**, with the per-domain figures printed directly
+    under it, and `split.strategy: domain-holdout` available for the pessimistic, leakage-free number (§3.2).
+
+---
+
+## 13. What to do first
+
+1. `go get github.com/gomlx/gomlx@v0.28.47 golang.org/x/image gopkg.in/yaml.v3 && go mod tidy` — pin the
+   version, verify `go build` works with `CGO_ENABLED=0`.
+2. Implement `config` and `imagex` (M1, M2), with unit tests, **before** touching GoMLX: everything in §5.1
+   and §4 is pure Go, fast to test, and is the part that silently corrupts results when it is wrong — it is
+   also the part `--classify` depends on to interpret the checkpoint.
+3. Implement `split` (M3) → run `./mlp --split-data` → check the counts (21 846 / 14 568, 3 641 + 2 428 per
+   class, `assets/` untouched, `decode-report.txt` shows 0 undecodable).
+4. Implement `modelx` (M4) using the §6 snippet **including its gotchas**, train for 5 epochs
+   (`epochs: 5`) as a smoke test, then run the real thing; repeat the smoke test once with
+   `activation: sigmoid` + `lr_schedule: cosine`.
+5. Implement `classify` (M5) → the §3.4 output format becomes verifiable, and the §5.3 guard test (M6) with it.
+6. Run M6 robustness pass, then the ablations that answer the interesting question: `relu` vs. `sigmoid` and
+   `constant` vs. `cosine` lr on the real 14 568-image test set, recording the outcome in `README.md`.
